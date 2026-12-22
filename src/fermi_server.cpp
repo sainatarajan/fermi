@@ -165,8 +165,9 @@ public:
         }
         const auto t0 = std::chrono::steady_clock::now();
         live_ = std::move(hit->ckpts);
+        const int saved_pos = live_.back().pos; // the KV was saved up to the newest checkpoint
         live_.resize(best.index + 1);
-        engine_.restore_kv(live_.back().pos, hit->kv.get());
+        engine_.restore_kv(live_.back().pos, hit->kv.get(), saved_pos);
         engine_.restore_checkpoint(live_.back());
         std::printf("  [cache] restored a %zu-token conversation in %.0f ms\n", best.tokens, ms_since(t0));
         return best.tokens;

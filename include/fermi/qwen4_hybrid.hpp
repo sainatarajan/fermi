@@ -45,8 +45,9 @@ struct StateCheckpoint {
     std::vector<float> ple_conv_hist;
     std::vector<std::vector<float>> gdn_conv_host;
     std::vector<std::vector<float>> gdn_ssm_host;
+    std::vector<float> trunk_h; // hidden state of the last token, input of the next MTP position
     size_t bytes() const noexcept {
-        size_t n = token_history.size() * sizeof(uint32_t) + ple_conv_hist.size() * sizeof(float);
+        size_t n = token_history.size() * sizeof(uint32_t) + (ple_conv_hist.size() + trunk_h.size()) * sizeof(float);
         for (const auto& v : gdn_conv_host) n += v.size() * sizeof(float);
         for (const auto& v : gdn_ssm_host) n += v.size() * sizeof(float);
         return n;
@@ -90,7 +91,8 @@ public:
     // Copies the attention KV of positions [0, n_pos) to host memory of kv_bytes(n_pos) bytes, and back.
     size_t kv_bytes(int n_pos) const noexcept;
     void save_kv(int n_pos, uint8_t* dst) const;
-    void restore_kv(int n_pos, const uint8_t* src);
+    // saved_pos is the n_pos that src was saved with, which sets its layout; n_pos may be smaller.
+    void restore_kv(int n_pos, const uint8_t* src, int saved_pos);
 
     // Logits of the last computed position (after a prefill or forward_token that asked for logits).
     void copy_last_logits(std::vector<float>& out) const;
@@ -145,6 +147,9 @@ private:
     void decay_decode_heat();
     void poll_expert_swaps(bool wait);
     void schedule_expert_swaps(int max_swaps);
+    // Stores the MTP layer's K/V for n committed tokens at positions pos.. . Each token is paired with the trunk state of the token
+    // before it: d_h_prev for the first, then the rows of d_h ([n - 1, 8192]).
+    void mtp_store_kv(const uint32_t* toks, int n, int pos, const float* d_h_prev, const float* d_h);
     uint32_t mtp_forward_one(uint32_t emb_tok, const float* d_h_in, int mtp_pos, bool compute_logits, int cpu_threads);
     void verify_tokens_batch(
         const std::vector<uint32_t>& toks,

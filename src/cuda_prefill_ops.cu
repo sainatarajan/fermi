@@ -1520,6 +1520,16 @@ __global__ void qsa_tc_finalize_kernel(
     out[(static_cast<size_t>(t) * 16 + h) * 256 + d] = (O_acc[row_idx * 256 + d] * inv_l) * pf_sigmoid(src_g[d]);
 }
 
+void cuda_qsa_store_kv(
+    const float* d_k_in, const float* d_v_in, const float* d_k_norm,
+    uint16_t* d_k_cache, uint16_t* d_v_cache,
+    int base_pos, int B, int n_head_kv, int head_dim, int rope_dim, float rope_theta, float eps, void* stream)
+{
+    dim3 grid(n_head_kv, B);
+    qsa_prep_kv_prefill_kernel<<<grid, head_dim, 0, static_cast<cudaStream_t>(stream)>>>(
+        d_k_in, d_v_in, d_k_norm, d_k_cache, d_v_cache, base_pos, B, n_head_kv, head_dim, rope_dim, rope_theta, eps);
+}
+
 void cuda_qsa_prefill_chunk(
     const float* d_qg, const float* d_k_in, const float* d_v_in,
     const float* d_q_norm, const float* d_k_norm,

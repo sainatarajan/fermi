@@ -108,6 +108,12 @@ void cuda_qsa_prefill_chunk(
     int base_pos, int B, int n_head, int n_head_kv, int head_dim, int rope_dim, float rope_theta, float eps, void* stream,
     void* cublas_handle = nullptr);
 
+// Only the K/V half of the above: normalizes, rotates and stores B positions, without attending.
+void cuda_qsa_store_kv(
+    const float* d_k_in, const float* d_v_in, const float* d_k_norm,
+    uint16_t* d_k_cache, uint16_t* d_v_cache,
+    int base_pos, int B, int n_head_kv, int head_dim, int rope_dim, float rope_theta, float eps, void* stream);
+
 // BF16 <-> FP32 conversion for compact layer-by-layer residual stream (170 MiB at 10K ctx)
 void cuda_f32_to_bf16(const float* d_src, uint16_t* d_dst, size_t n, void* stream);
 void cuda_bf16_to_f32(const uint16_t* d_src, float* d_dst, size_t n, void* stream);

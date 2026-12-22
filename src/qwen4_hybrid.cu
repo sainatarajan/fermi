@@ -565,6 +565,7 @@ void Qwen4HybridEngine::reset_state() {
     prev_tok1_ = 248044;
     prev_tok2_ = 248044;
     std::fill(ple_conv_hist_.begin(), ple_conv_hist_.end(), 0.0f);
+    if (d_last_trunk_R_) cudaMemset(d_last_trunk_R_, 0, kHcDim * sizeof(float));
     for (float* p : d_gdn_conv_) cudaMemset(p, 0, (kSsmConvK - 1) * kSsmConvC * sizeof(float));
     for (float* p : d_gdn_ssm_)  cudaMemset(p, 0, kSsmHv * kSsmState * kSsmState * sizeof(float));
     stats_.expert_gpu_hits = 0;
@@ -824,6 +825,7 @@ uint32_t Qwen4HybridEngine::forward_token(uint32_t token_id, bool compute_logits
         cuda_gr_write(d_R_, d_block_out_, d_di_ + kHcLr, kHc, kEmbd, stream_);
     }
 
+    if (has_mtp_) mtp_store_kv(&token_id, 1, pos_, d_last_trunk_R_, nullptr);
     prev_tok2_ = prev_tok1_;
     prev_tok1_ = token_id;
     pos_++;
@@ -988,6 +990,10 @@ StateCheckpoint Qwen4HybridEngine::save_checkpoint(const std::vector<uint32_t>& 
         cudaMemcpy(ckpt.gdn_conv_host[i].data(), d_gdn_conv_[i], c_elems * sizeof(float), cudaMemcpyDeviceToHost);
         cudaMemcpy(ckpt.gdn_ssm_host[i].data(),  d_gdn_ssm_[i],  s_elems * sizeof(float), cudaMemcpyDeviceToHost);
     }
+    if (d_last_trunk_R_) {
+        ckpt.trunk_h.resize(kHcDim);
+        cudaMemcpy(ckpt.trunk_h.data(), d_last_trunk_R_, kHcDim * sizeof(float), cudaMemcpyDeviceToHost);
+    }
     return ckpt;
 }
 
@@ -1001,10 +1007,11 @@ void Qwen4HybridEngine::restore_checkpoint(const StateCheckpoint& ckpt) {
         cudaMemcpy(d_gdn_conv_[i], ckpt.gdn_conv_host[i].data(), ckpt.gdn_conv_host[i].size() * sizeof(float), cudaMemcpyHostToDevice);
         cudaMemcpy(d_gdn_ssm_[i],  ckpt.gdn_ssm_host[i].data(),  ckpt.gdn_ssm_host[i].size() * sizeof(float),  cudaMemcpyHostToDevice);
     }
+    if (d_last_trunk_R_ && !ckpt.trunk_h.empty()) cudaMemcpy(d_last_trunk_R_, ckpt.trunk_h.data(), kHcDim * sizeof(float), cudaMemcpyHostToDevice);
 }
 
 size_t Qwen4HybridEngine::kv_bytes(int n_pos) const noexcept {
-    return 2 * d_qsa_k_.size() * static_cast<size_t>(n_pos) * kHeadKv * kHeadDim * sizeof(uint16_t);
+    return 2 * (d_qsa_k_.size() + (has_mtp_ ? 1 : 0)) * static_cast<size_t>(n_pos) * kHeadKv * kHeadDim * sizeof(uint16_t);
 }
 
 void Qwen4HybridEngine::save_kv(int n_pos, uint8_t* dst) const {
@@ -1013,13 +1020,22 @@ void Qwen4HybridEngine::save_kv(int n_pos, uint8_t* dst) const {
         cudaMemcpy(dst,     d_qsa_k_[i], n, cudaMemcpyDeviceToHost);
         cudaMemcpy(dst + n, d_qsa_v_[i], n, cudaMemcpyDeviceToHost);
     }
+    if (has_mtp_) {
+        cudaMemcpy(dst,     d_mtp_k_, n, cudaMemcpyDeviceToHost);
+        cudaMemcpy(dst + n, d_mtp_v_, n, cudaMemcpyDeviceToHost);
+    }
 }
 
-void Qwen4HybridEngine::restore_kv(int n_pos, const uint8_t* src) {
+void Qwen4HybridEngine::restore_kv(int n_pos, const uint8_t* src, int saved_pos) {
     const size_t n = static_cast<size_t>(n_pos) * kHeadKv * kHeadDim * sizeof(uint16_t);
-    for (size_t i = 0; i < d_qsa_k_.size(); ++i, src += 2 * n) {
-        cudaMemcpy(d_qsa_k_[i], src,     n, cudaMemcpyHostToDevice);
-        cudaMemcpy(d_qsa_v_[i], src + n, n, cudaMemcpyHostToDevice);
+    const size_t stride = static_cast<size_t>(saved_pos) * kHeadKv * kHeadDim * sizeof(uint16_t);
+    for (size_t i = 0; i < d_qsa_k_.size(); ++i, src += 2 * stride) {
+        cudaMemcpy(d_qsa_k_[i], src,          n, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_qsa_v_[i], src + stride, n, cudaMemcpyHostToDevice);
+    }
+    if (has_mtp_) {
+        cudaMemcpy(d_mtp_k_, src,          n, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_mtp_v_, src + stride, n, cudaMemcpyHostToDevice);
     }
 }
 
@@ -1043,6 +1059,57 @@ void Qwen4HybridEngine::score_tokens3(const std::vector<uint32_t>& toks, std::ve
     schedule_expert_swaps(kSwapsPerStep);
 }
 
+void Qwen4HybridEngine::mtp_store_kv(const uint32_t* toks, int n, int pos, const float* d_h_prev, const float* d_h) {
+    if (!has_mtp_ || n <= 0) return;
+    if (!ensure_prefill_buffers(std::max(pf_max_b_, 4 * 8))) return;
+    auto st = static_cast<cudaStream_t>(stream_);
+    const auto& dl = d_mtp_layer_;
+    // A few rows go through the integer GEMV that decoding uses; more are worth dequantizing the weights for.
+    const auto gemm = [&](const DevTensor& w, int n_rows, int n_cols, const float* x, float* y, int rows) {
+        if (rows > 8) { bgemm_.gemm_any(w.type, w.ptr, 0, n_rows, n_cols, x, y, rows, stream_); return; }
+        for (int r = 0; r < rows; r += 4) {
+            cuda_gemv_any_t(w.type, w.ptr, 0, n_rows, n_cols, x + static_cast<size_t>(r) * n_cols, y + static_cast<size_t>(r) * n_rows,
+                            std::min(4, rows - r), stream_, false);
+        }
+    };
+    const auto hnorm = [&](const float* h, float* out, int rows) {
+        cuda_rms_norm_prefill(h, static_cast<const float*>(d_mtp_hnorm_.ptr), out, rows, 1, kHcDim, kRmsEps, stream_); // one RMS over all 4 streams
+    };
+    const int max_n = pf_max_b_ / 2; // the [4n, 4096] projection input has to fit a [pf_max_b_, 8192] buffer
+    std::vector<float> h_emb;
+    for (int off = 0; off < n; off += max_n) {
+        const int B = std::min(max_n, n - off);
+        h_emb.resize(static_cast<size_t>(B) * kEmbd);
+        for (int t = 0; t < B; ++t) {
+            dequantize_row(tok_embd_->type, model_.shard1().tensor_data(*tok_embd_), toks[off + t], kEmbd, h_emb.data() + static_cast<size_t>(t) * kEmbd);
+        }
+        // [enorm(e); hnorm(h)] for each of the 4 streams of each token
+        cudaMemcpyAsync(d_pf_block_out_, h_emb.data(), h_emb.size() * sizeof(float), cudaMemcpyHostToDevice, st);
+        cuda_rms_norm_prefill(d_pf_block_out_, static_cast<const float*>(d_mtp_enorm_.ptr), d_pf_mixed_, B, 1, kEmbd, kRmsEps, stream_);
+        hnorm(off == 0 ? d_h_prev : d_h + static_cast<size_t>(off - 1) * kHcDim, d_pf_xn_, 1);
+        if (B > 1) hnorm(d_h + static_cast<size_t>(off) * kHcDim, d_pf_xn_ + kHcDim, B - 1);
+        constexpr size_t kRow = kEmbd * sizeof(float);
+        for (int c = 0; c < kHc; ++c) {
+            cudaMemcpy2DAsync(d_pf_gate_hc_ + static_cast<size_t>(c) * 2 * kEmbd, kHc * 2 * kRow, d_pf_mixed_, kRow, kRow, B, cudaMemcpyDeviceToDevice, st);
+        }
+        cudaMemcpy2DAsync(d_pf_gate_hc_ + kEmbd, 2 * kRow, d_pf_xn_, kRow, kRow, static_cast<size_t>(B) * kHc, cudaMemcpyDeviceToDevice, st);
+        gemm(d_mtp_eh_proj_, kEmbd, 2 * kEmbd, d_pf_gate_hc_, d_pf_qkvz_, B * kHc);
+
+        // Read half of the attention block, then K and V only
+        const int di_stride = kHcLr + kHc;
+        cuda_rms_norm_prefill(d_pf_qkvz_, static_cast<const float*>(dl.hc_attn_norm.ptr), d_pf_xn_, B, kHc, kEmbd, kRmsEps, stream_);
+        gemm(dl.hc_attn_di, di_stride, kHcDim, d_pf_xn_, d_pf_di_, B);
+        cuda_silu_scale_strided(d_pf_di_, B, di_stride, kHcLr, 1.0f / static_cast<float>(kHc), stream_);
+        cudaMemcpy2DAsync(d_pf_lo_, kHcLr * sizeof(float), d_pf_di_, di_stride * sizeof(float), kHcLr * sizeof(float), B, cudaMemcpyDeviceToDevice, st);
+        gemm(dl.hc_attn_up, kHcDim, kHcLr, d_pf_lo_, d_pf_gate_hc_, B);
+        cuda_hc_gate_mean_prefill(d_pf_xn_, d_pf_gate_hc_, d_pf_mixed_, B, kHc, kEmbd, stream_);
+        gemm(dl.attn_k, kHeadKv * kHeadDim, kEmbd, d_pf_mixed_, d_pf_k_, B);
+        gemm(dl.attn_v, kHeadKv * kHeadDim, kEmbd, d_pf_mixed_, d_pf_v_, B);
+        cuda_qsa_store_kv(d_pf_k_, d_pf_v_, static_cast<const float*>(dl.attn_k_norm.ptr), d_mtp_k_, d_mtp_v_,
+                          pos + off, B, kHeadKv, kHeadDim, kRopeDim, kRopeTheta, kRmsEps, stream_);
+    }
+}
+
 uint32_t Qwen4HybridEngine::mtp_forward_one(
     uint32_t emb_tok,
     const float* d_h_in,
@@ -1060,9 +1127,8 @@ uint32_t Qwen4HybridEngine::mtp_forward_one(
     cudaMemcpyAsync(d_mtp_concat_, row_e, kEmbd * sizeof(float), cudaMemcpyHostToDevice, st);
     cuda_rms_norm_batched(d_mtp_concat_, static_cast<const float*>(d_mtp_enorm_.ptr), d_mtp_concat_, 1, kEmbd, kRmsEps, stream_);
 
-    // 2. nextn.hnorm, then nextn.eh_proj([enorm(e); h_norm[c]]) -> d_R_[c]. llama.cpp takes one RMS over all 4 streams here, but one
-    // per stream measured better: 2.28 against 2.20 tokens per step. It affects only the drafts, never the output.
-    cuda_rms_norm_batched(d_h_in, static_cast<const float*>(d_mtp_hnorm_.ptr), d_xn_, kHc, kEmbd, kRmsEps, stream_);
+    // 2. nextn.hnorm (one RMS over all 4 streams), then nextn.eh_proj([enorm(e); h_norm[c]]) -> d_R_[c]
+    cuda_rms_norm_batched(d_h_in, static_cast<const float*>(d_mtp_hnorm_.ptr), d_xn_, 1, kHcDim, kRmsEps, stream_);
     for (int c = 0; c < kHc; ++c) {
         cudaMemcpyAsync(d_mtp_concat_ + kEmbd, d_xn_ + static_cast<size_t>(c) * kEmbd, kEmbd * sizeof(float), cudaMemcpyDeviceToDevice, st);
         cuda_gemv_any(d_mtp_eh_proj_.type, d_mtp_eh_proj_.ptr, 0, kEmbd, 2 * kEmbd,
@@ -1501,7 +1567,7 @@ std::vector<uint32_t> Qwen4HybridEngine::decode_step_speculative(
     uint32_t cur_in = last_tok;
     for (int k = 0; k < K; ++k) {
         const float* h_in = (k == 0) ? d_last_trunk_R_ : d_R_mtp_;
-        uint32_t dt = mtp_forward_one(cur_in, h_in, base_pos - 1 + k, true, cpu_threads);
+        uint32_t dt = mtp_forward_one(cur_in, h_in, base_pos + k, true, cpu_threads);
         toks.push_back(dt);
         cur_in = dt;
     }
@@ -1553,6 +1619,8 @@ std::vector<uint32_t> Qwen4HybridEngine::decode_step_speculative(
         prev_tok2_ = toks[static_cast<size_t>(n_acc - 2)];
         prev_tok1_ = toks[static_cast<size_t>(n_acc - 1)];
     }
+    // The accepted drafts' MTP entries were made from drafted states, or not at all for the last one: redo them from the trunk's
+    mtp_store_kv(toks.data() + 1, n_acc - 1, base_pos + 1, d_pf_R_, d_pf_R_ + kHcDim);
     cudaMemcpyAsync(d_last_trunk_R_, d_pf_R_ + static_cast<size_t>(n_acc - 1) * kHcDim,
                     kHcDim * sizeof(float), cudaMemcpyDeviceToDevice, st);
     cudaStreamSynchronize(st);
@@ -2106,13 +2174,18 @@ uint32_t Qwen4HybridEngine::prefill_tokens_batched(
                 if (N >= 2) { prev_tok2_ = tokens[N - 2]; prev_tok1_ = tokens[N - 1]; }
                 else        { prev_tok2_ = prev_tok1_;    prev_tok1_ = tokens[0]; }
                 pos_ += static_cast<int>(N);
+                if (has_mtp_) {
+                    for (size_t off = 0; off < N; off += kSub) {
+                        const int B = static_cast<int>(std::min<size_t>(kSub, N - off));
+                        cuda_bf16_to_f32(d_R_full + off * kHcDim, d_pf_R_, static_cast<size_t>(B) * kHcDim, stream_);
+                        mtp_store_kv(tokens.data() + off, B, base_pos_all + static_cast<int>(off), d_last_trunk_R_, d_pf_R_);
+                        cudaMemcpyAsync(d_last_trunk_R_, d_pf_R_ + static_cast<size_t>(B - 1) * kHcDim, kHcDim * sizeof(float), cudaMemcpyDeviceToDevice, st);
+                    }
+                }
 
                 uint32_t next_tok = 0;
                 if (compute_last_logits) {
                     cuda_bf16_to_f32(d_R_full + (N - 1) * kHcDim, d_R_, kHcDim, stream_);
-                    if (d_last_trunk_R_) {
-                        cudaMemcpyAsync(d_last_trunk_R_, d_R_, kHcDim * sizeof(float), cudaMemcpyDeviceToDevice, st);
-                    }
                     gpu_gr_read(d_out_hc_norm_, d_out_hc_down_, d_out_hc_up_, false);
                     cuda_gemv_any(d_lm_head_.type, d_lm_head_.ptr, 0, 248320, kEmbd, d_mixed_, d_logits_, stream_);
                     cuda_argmax_f32(d_logits_, 248320, d_argmax_, stream_);
@@ -2542,6 +2615,11 @@ uint32_t Qwen4HybridEngine::prefill_tokens_batched(
             ms_pf_moe += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tm0).count();
         }
 
+        if (has_mtp_) {
+            mtp_store_kv(tokens.data() + off, B, base_pos, d_last_trunk_R_, d_pf_R_);
+            cudaMemcpyAsync(d_last_trunk_R_, d_pf_R_ + static_cast<size_t>(B - 1) * kHcDim, kHcDim * sizeof(float), cudaMemcpyDeviceToDevice, st);
+        }
+
         // Advance sequence position & PLE token history
         for (int t = 0; t < B; ++t) {
             prev_tok2_ = prev_tok1_;
@@ -2554,9 +2632,6 @@ uint32_t Qwen4HybridEngine::prefill_tokens_batched(
     if (compute_last_logits) {
         const int last_b = static_cast<int>((tokens.size() - 1) % static_cast<size_t>(chunk_size));
         cudaMemcpyAsync(d_R_, d_pf_R_ + static_cast<size_t>(last_b) * kHcDim, kHcDim * sizeof(float), cudaMemcpyDeviceToDevice, st);
-        if (d_last_trunk_R_) {
-            cudaMemcpyAsync(d_last_trunk_R_, d_R_, kHcDim * sizeof(float), cudaMemcpyDeviceToDevice, st);
-        }
         gpu_gr_read(d_out_hc_norm_, d_out_hc_down_, d_out_hc_up_, false);
         cuda_gemv_any(d_lm_head_.type, d_lm_head_.ptr, 0, 248320, kEmbd, d_mixed_, d_logits_, stream_);
         cuda_argmax_f32(d_logits_, 248320, d_argmax_, stream_);
