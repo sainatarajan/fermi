@@ -1,0 +1,18 @@
+# Build outputs
+build/
+*.exe
+*.obj
+*.lib
+*.pdb
+*.ilk
+*.exp
+
+# Python / uv
+__pycache__/
+*.pyc
+.venv/
+
+# Local benchmarks, logs, profile & setup script
+benchmarks/
+fermi_expert_profile.bin
+init_git_history.sh
