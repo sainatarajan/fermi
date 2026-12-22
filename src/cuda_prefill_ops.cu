@@ -1736,32 +1736,24 @@ __global__ void ple_conv1d_add_prefill_kernel(
     const float* __restrict__ d_N,
     const uint16_t* __restrict__ d_kw_f16,
     float* __restrict__ d_hist,
-    int B, int hc_dim, int conv_k)
+    int B, int hc_dim, int dil)
 {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= hc_dim) return;
-    // Fast path for Qwen4 conv_k == 4 (3 history taps in registers!)
-    __half hw0, hw1, hw2, hw3;
-    memcpy(&hw0, d_kw_f16 + static_cast<size_t>(i) * conv_k + 0, 2);
-    memcpy(&hw1, d_kw_f16 + static_cast<size_t>(i) * conv_k + 1, 2);
-    memcpy(&hw2, d_kw_f16 + static_cast<size_t>(i) * conv_k + 2, 2);
-    memcpy(&hw3, d_kw_f16 + static_cast<size_t>(i) * conv_k + 3, 2);
-    float w0 = __half2float(hw0), w1 = __half2float(hw1), w2 = __half2float(hw2), w3 = __half2float(hw3);
-    float h0 = d_hist[0 * hc_dim + i];
-    float h1 = d_hist[1 * hc_dim + i];
-    float h2 = d_hist[2 * hc_dim + i];
+    // Causal 4-tap depthwise convolution with dilation dil. d_hist holds the inputs of the last 3*dil tokens, oldest first.
+    __half hw[4];
+    memcpy(hw, d_kw_f16 + static_cast<size_t>(i) * 4, 8);
+    const float w0 = __half2float(hw[0]), w1 = __half2float(hw[1]), w2 = __half2float(hw[2]), w3 = __half2float(hw[3]);
+    const int n_hist = 3 * dil;
+    const auto x = [&](int t) { return t >= 0 ? d_N[static_cast<size_t>(t) * hc_dim + i] : d_hist[static_cast<size_t>(t + n_hist) * hc_dim + i]; };
 
     for (int t = 0; t < B; ++t) {
         const size_t idx = static_cast<size_t>(t) * hc_dim + i;
-        float nt = d_N[idx];
-        float acc = w0 * h0 + w1 * h1 + w2 * h2 + w3 * nt;
-        h0 = h1; h1 = h2; h2 = nt;
-        float silu_c = acc / (1.0f + __expf(-acc));
-        d_R[idx] += d_G[idx] + silu_c;
+        const float acc = w0 * x(t - 3 * dil) + w1 * x(t - 2 * dil) + w2 * x(t - dil) + w3 * d_N[idx];
+        d_R[idx] += d_G[idx] + acc / (1.0f + __expf(-acc));
     }
-    d_hist[0 * hc_dim + i] = h0;
-    d_hist[1 * hc_dim + i] = h1;
-    d_hist[2 * hc_dim + i] = h2;
+    // Oldest first, so each entry is read before it is overwritten
+    for (int k = 0; k < n_hist; ++k) d_hist[static_cast<size_t>(k) * hc_dim + i] = x(B - n_hist + k);
 }
 
 void cuda_ple_gate_norm_prefill(
@@ -1779,11 +1771,11 @@ void cuda_ple_gate_norm_prefill(
 void cuda_ple_conv1d_add_prefill(
     float* d_R, const float* d_G, const float* d_N,
     const uint16_t* d_kw_f16, float* d_hist,
-    int B, int hc_dim, int conv_k, void* stream)
+    int B, int hc_dim, int dil, void* stream)
 {
     if (B <= 0) return;
     ple_conv1d_add_prefill_kernel<<<(hc_dim + 255) / 256, 256, 0, static_cast<cudaStream_t>(stream)>>>(
-        d_R, d_G, d_N, d_kw_f16, d_hist, B, hc_dim, conv_k);
+        d_R, d_G, d_N, d_kw_f16, d_hist, B, hc_dim, dil);
 }
 
 } // namespace fermi

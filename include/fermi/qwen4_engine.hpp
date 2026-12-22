@@ -113,6 +113,9 @@ private:
     static constexpr int kSsmHv = 32;
     static constexpr int kSsmConvC = 8192;
     static constexpr int kSsmConvK = 4;
+    static constexpr int kPleConvK = 4;
+    static constexpr int kPleDil   = 3;  // the PLE convolution is dilated by the n-gram size
+    static constexpr int kPleHist  = (kPleConvK - 1) * kPleDil;
     static constexpr float kRmsEps = 1e-6f;
     static constexpr float kRopeTheta = 10000000.0f;
 
@@ -123,7 +126,7 @@ private:
     uint32_t prev_tok2_ = 248044;
 
     std::vector<float> R_; // [8192] residual stream stack
-    std::vector<float> ple_conv_hist_; // [3 * 8192]
+    std::vector<float> ple_conv_hist_; // [9 * 8192]
 
     // 30 GDN states
     std::vector<std::vector<float>> gdn_conv_state_; // each [3 * 8192]

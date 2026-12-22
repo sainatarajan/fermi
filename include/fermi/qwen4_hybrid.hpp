@@ -312,6 +312,9 @@ private:
     static constexpr int kSsmHv = 32;
     static constexpr int kSsmConvC = 8192;
     static constexpr int kSsmConvK = 4;
+    static constexpr int kPleConvK = 4;
+    static constexpr int kPleDil   = 3;   // the PLE convolution is dilated by the n-gram size: it reads t, t-3, t-6 and t-9
+    static constexpr int kPleHist  = (kPleConvK - 1) * kPleDil;
     static constexpr float kRmsEps = 1e-6f;
     static constexpr float kRopeTheta = 10000000.0f;
 };

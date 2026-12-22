@@ -131,6 +131,11 @@ __global__ void q5_k_dp4a_gemv_kernel(const BlockQ5K* __restrict__ W, const Bloc
     if (lane == 0) y[r] = acc;
 }
 
+// Four packed 6-bit values (0..63) to signed bytes (-32..31). The top bit keeps a borrow from leaking into the next byte.
+__device__ __forceinline__ int q6_signed4(uint32_t v) {
+    return static_cast<int>(((v | 0x80808080u) - 0x20202020u) ^ 0x80808080u);
+}
+
 __global__ void q6_k_dp4a_gemv_kernel(const BlockQ6K* __restrict__ W, const BlockQ8_1_Ops* __restrict__ Xq, float* __restrict__ y, int n_rows, int n_cols) {
     const int r = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
     const int lane = threadIdx.x & 31;
@@ -162,8 +167,8 @@ __global__ void q6_k_dp4a_gemv_kernel(const BlockQ6K* __restrict__ W, const Bloc
         const uint32_t sh_hi = part ? 6u : 4u;
         const uint32_t h_lo = ((qh4 >> sh_lo) & 0x03030303u) << 4;
         const uint32_t h_hi = ((qh4 >> sh_hi) & 0x03030303u) << 4;
-        const int w_lo = static_cast<int>(((ql4 & 0x0F0F0F0Fu) | h_lo) - 0x20202020u);
-        const int w_hi = static_cast<int>((((ql4 >> 4) & 0x0F0F0F0Fu) | h_hi) - 0x20202020u);
+        const int w_lo = q6_signed4((ql4 & 0x0F0F0F0Fu) | h_lo);
+        const int w_hi = q6_signed4(((ql4 >> 4) & 0x0F0F0F0Fu) | h_hi);
 
         const int sb_lo = half * 4 + part;       // 32-elem subblock for q1/q2
         const int sb_hi = half * 4 + part + 2;   // 32-elem subblock for q3/q4
@@ -804,8 +809,8 @@ __global__ void q6_k_dp4a_gemv_t_kernel(const BlockQ6K* __restrict__ W, const Bl
         qh4 = dev::ld32_a2(qh + w * 4);
         const uint32_t h_lo = ((qh4 >> sh_lo) & 0x03030303u) << 4;
         const uint32_t h_hi = ((qh4 >> sh_hi) & 0x03030303u) << 4;
-        const int w_lo = static_cast<int>(((ql4 & 0x0F0F0F0Fu) | h_lo) - 0x20202020u);
-        const int w_hi = static_cast<int>((((ql4 >> 4) & 0x0F0F0F0Fu) | h_hi) - 0x20202020u);
+        const int w_lo = q6_signed4((ql4 & 0x0F0F0F0Fu) | h_lo);
+        const int w_hi = q6_signed4(((ql4 >> 4) & 0x0F0F0F0Fu) | h_hi);
 
         const float d_sc_lo = d * static_cast<float>(sc[is + part * 2]);
         const float d_sc_hi = d * static_cast<float>(sc[is + part * 2 + 4]);

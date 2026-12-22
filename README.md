@@ -20,22 +20,22 @@ A custom, hardware-specialized local LLM inference engine (inspired by Strata, H
 | **Peak VRAM** | **6,336 MiB** | 6,654 MiB | 6,942 MiB |
 | **Peak RAM** | 19.1 GiB | **16.2 GiB** | 17.9 GiB |
 
-Strata ran earlier the same day, not alternating with these Fermi runs. The prompt is `benchmarks/prompts/code_10k.txt`; Fermi's `fermi_expert_profile.bin` was learned from it.
+Strata ran earlier the same day, not alternating with these Fermi runs. The prompt is `benchmarks/prompts/code_10k.txt`; Fermi's `fermi_expert_profile.bin` was learned from it. These Fermi runs predate the accuracy fixes below; run back to back, the old and new builds read the prompt equally fast (8.0–8.1 s).
 
 ### Agentic suites
 
 | Suite | Fermi | Strata |
 | :--- | ---: | ---: |
 | **Bug fixing:** tasks solved | 12/12 (1 run) | 24/24 (2 runs) |
-| Bug fixing: valid tool calls | 68/68 | 130/130 |
-| Bug fixing: total time for 12 tasks | 138 s | 145–213 s; a third, unfinished run did 10 tasks in 101 s (Fermi: 103 s) |
-| **Growing chat** (8K to 14.5K tokens): median TTFT per turn | **1.14–1.16 s** (2 runs) | 1.46–1.72 s (3 runs) |
-| Growing chat: median decode | 44.2–46.6 tok/s | 35.3–49.3 tok/s |
-| Growing chat: total time | **45.5–46.0 s** | 47.2–59.5 s |
-| **Side request:** TTFT on returning to a 10K chat | **0.8–1.0 s** (2 runs) | 7.0–10.7 s (2 runs) |
+| Bug fixing: valid tool calls | 72/72 | 130/130 |
+| Bug fixing: total time for 12 tasks | 153 s | 145–213 s; a third, unfinished run did 10 tasks in 101 s (Fermi: 109 s) |
+| **Growing chat** (8K to 14.5K tokens): median TTFT per turn | **1.10–1.16 s** (2 runs) | 1.46–1.72 s (3 runs) |
+| Growing chat: median decode | 46.5–49.5 tok/s | 35.3–49.3 tok/s |
+| Growing chat: total time | **43.4–44.4 s** | 47.2–59.5 s |
+| **Side request:** TTFT on returning to a 10K chat | **0.7–0.9 s** (1 run) | 7.0–10.7 s (2 runs) |
 | **Recall** at 13K tokens: right file and function | 50/50 (1 run) | 50/50 and 49/50 (2 runs) |
 | Recall: right line number | 36/50 | 38/50 and 40/50 |
-| Recall: TTFT for later questions | **0.50 s** | 8.9–11.8 s |
+| Recall: TTFT for later questions | **0.51 s** | 8.9–11.8 s |
 | Peak VRAM over all suites | 7,072 MiB | **6,654 MiB** |
 
 - **Strata varies between runs**, so treat small differences, including bug-fix time, as ties.
@@ -45,8 +45,16 @@ Strata ran earlier the same day, not alternating with these Fermi runs. The prom
 
 Both engines were scored on the same real next tokens after prompts of 300 to 14,000 tokens (3,446 positions):
 
-- **Loss:** Fermi's NLL is higher than llama.cpp's (f16 KV) by 0.013 ± 0.006. That is about two standard errors, so a very small loss is possible.
-- **Top choice:** both pick the same top token 96.4% of the time.
+- **Loss:** Fermi's NLL differs from llama.cpp's (f16 KV) by +0.001 ± 0.003, so no loss is measurable.
+- **Top choice:** both pick the same top token 98.7% of the time.
+- **KL divergence:** 0.012. On three of the texts, llama.cpp differs from itself by 0.005–0.035 when run as a server, in one batch or on the CPU.
+
+Two bugs were fixed on 2026-12-22; before that, KL was 0.041 and the top token matched 96.4% of the time:
+
+- **Q6_K weights during decoding:** a borrow between packed bytes made many weights off by one, in every layer's gates and in the output matrix.
+- **PLE convolution:** it read the last 4 tokens instead of every third token (t, t-3, t-6, t-9).
+
+One known difference remains. Past 2,048 tokens the model is meant to attend only to the positions its indexer picks, and Fermi attends to all of them. Making llama.cpp do the same at 14,000 tokens did not raise its loss (-0.011 ± 0.007, 450 positions).
 
 Raw data is in `benchmarks/results/` (`bench_10k_all3_*`, `agentic/`, `score_parity/`). In the 10K reports from before 12:40 on 2026-12-22, Strata was thinking even though they say it wasn't.
 

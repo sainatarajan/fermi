@@ -45,6 +45,17 @@ constexpr uint64_t kPleVocH[16] = {
     10000223, 10000229, 10000247, 10000253, 10000261, 10000271, 10000303, 10000339
 };
 
+constexpr uint32_t kPleEos = 248044;
+
+// The 16 PLE table rows of a token: 8 hashed from the last 2 tokens, 8 from the last 3. An end-of-text token hides what is before it.
+template <typename Id>
+void ple_row_ids(uint32_t tok, uint32_t prev1, uint32_t prev2, Id* rows) noexcept {
+    if (prev1 == kPleEos) prev2 = kPleEos;
+    const uint64_t h2 = (static_cast<uint64_t>(tok) * kPleMultH[0]) ^ (static_cast<uint64_t>(prev1) * kPleMultH[1]);
+    const uint64_t h3 = h2 ^ (static_cast<uint64_t>(prev2) * kPleMultH[2]);
+    for (int h = 0; h < 16; ++h) rows[h] = static_cast<Id>(kPleOffH[h] + (((h < 8) ? h2 : h3) % kPleVocH[h]));
+}
+
 template <typename T>
 T* dev_alloc(size_t count, std::vector<void*>& tracker) {
     T* p = nullptr;
@@ -368,7 +379,7 @@ bool Qwen4HybridEngine::init(
     d_ple_emb_       = dev_alloc<float>(kEmbd, all_dev_allocs_);
     d_ple_key_out_   = dev_alloc<float>(kHcDim, all_dev_allocs_);
     d_ple_val_out_   = dev_alloc<float>(kEmbd, all_dev_allocs_);
-    d_ple_hist_      = dev_alloc<float>((kSsmConvK - 1) * kHcDim, all_dev_allocs_);
+    d_ple_hist_      = dev_alloc<float>(kPleHist * kHcDim, all_dev_allocs_);
 
     d_gdn_conv_.resize(static_cast<size_t>(gdn_cnt));
     d_gdn_ssm_.resize(static_cast<size_t>(gdn_cnt));
@@ -414,7 +425,7 @@ bool Qwen4HybridEngine::init(
     cudaHostAlloc(&h_cpu_moe_pin_, 4 * kEmbd * sizeof(float), cudaHostAllocMapped);
     cudaHostGetDevicePointer(&d_cpu_moe_pin_, h_cpu_moe_pin_, 0);
     cudaHostAlloc(&h_argmax_pin_,  4 * sizeof(uint32_t), cudaHostAllocDefault);
-    cudaHostAlloc(&h_verify_pin_, (4 * kHcDim + 4 * kEmbd + 5 * (kSsmConvK - 1) * kHcDim) * sizeof(float), cudaHostAllocDefault);
+    cudaHostAlloc(&h_verify_pin_, (4 * kHcDim + 4 * kEmbd + 5 * kPleHist * kHcDim) * sizeof(float), cudaHostAllocDefault);
     { cudaEvent_t ev = nullptr; cudaEventCreateWithFlags(&ev, cudaEventDisableTiming); ev_swap_ = ev; }
 
     // Pre-populate hot experts in remaining VRAM. The headroom covers the desktop and prefill scratch, which grows by ~33 KB per
@@ -543,7 +554,7 @@ bool Qwen4HybridEngine::init(
                     std::chrono::duration<double>(std::chrono::steady_clock::now() - tl0).count());
     }
 
-    ple_conv_hist_.resize((kSsmConvK - 1) * kHcDim, 0.0f);
+    ple_conv_hist_.resize(kPleHist * kHcDim, 0.0f);
     h_R_ple_.resize(kHcDim, 0.0f);
     reset_state();
     return true;
@@ -587,11 +598,10 @@ void Qwen4HybridEngine::run_ple_layer1_host(uint32_t token_id, int /*cpu_threads
     alignas(64) float emb[kEmbd];
     std::memset(emb, 0, sizeof(emb));
     std::vector<uint8_t> raw_row;
-    const uint64_t h2 = (static_cast<uint64_t>(token_id) * kPleMultH[0]) ^ (static_cast<uint64_t>(prev_tok1_) * kPleMultH[1]);
-    const uint64_t h3 = h2 ^ (static_cast<uint64_t>(prev_tok2_) * kPleMultH[2]);
+    uint32_t rows[16];
+    ple_row_ids(token_id, prev_tok1_, prev_tok2_, rows);
     for (int h = 0; h < 16; ++h) {
-        uint64_t row_id = kPleOffH[h] + (((h < 8) ? h2 : h3) % kPleVocH[h]);
-        if (model_.ple().read_token_row(static_cast<uint32_t>(row_id), raw_row)) {
+        if (model_.ple().read_token_row(rows[h], raw_row)) {
             dequantize_row(GgmlType::IQ4_NL, raw_row.data(), 0, 128, emb + h * 128);
         }
     }
@@ -626,12 +636,12 @@ void Qwen4HybridEngine::run_ple_layer1_host(uint32_t token_id, int /*cpu_threads
     const uint16_t* kw = reinterpret_cast<const uint16_t*>(s1.tensor_data(*ple_conv_));
     for (int i = 0; i < kHcDim; ++i) {
         float acc = 0.0f;
-        for (int k = 0; k < kSsmConvK - 1; ++k) acc += f16_h_to_f32(kw[i * kSsmConvK + k]) * ple_conv_hist_[static_cast<size_t>(k * kHcDim + i)];
-        acc += f16_h_to_f32(kw[i * kSsmConvK + (kSsmConvK - 1)]) * normed[i];
+        for (int k = 0; k < kPleConvK - 1; ++k) acc += f16_h_to_f32(kw[i * kPleConvK + k]) * ple_conv_hist_[static_cast<size_t>(k * kPleDil * kHcDim + i)];
+        acc += f16_h_to_f32(kw[i * kPleConvK + (kPleConvK - 1)]) * normed[i];
         conv_out[i] = acc;
     }
-    std::memmove(ple_conv_hist_.data(), ple_conv_hist_.data() + kHcDim, static_cast<size_t>((kSsmConvK - 2) * kHcDim) * sizeof(float));
-    std::memcpy(ple_conv_hist_.data() + (kSsmConvK - 2) * kHcDim, normed, kHcDim * sizeof(float));
+    std::memmove(ple_conv_hist_.data(), ple_conv_hist_.data() + kHcDim, static_cast<size_t>((kPleHist - 1) * kHcDim) * sizeof(float));
+    std::memcpy(ple_conv_hist_.data() + (kPleHist - 1) * kHcDim, normed, kHcDim * sizeof(float));
 
     for (int i = 0; i < kHcDim; ++i) h_R_ple_[static_cast<size_t>(i)] += gated[i] + silu_h(conv_out[i]);
     cudaMemcpyAsync(d_R_, h_R_ple_.data(), kHcDim * sizeof(float), cudaMemcpyHostToDevice, st);
@@ -1050,12 +1060,11 @@ uint32_t Qwen4HybridEngine::mtp_forward_one(
     cudaMemcpyAsync(d_mtp_concat_, row_e, kEmbd * sizeof(float), cudaMemcpyHostToDevice, st);
     cuda_rms_norm_batched(d_mtp_concat_, static_cast<const float*>(d_mtp_enorm_.ptr), d_mtp_concat_, 1, kEmbd, kRmsEps, stream_);
 
-    // 2. Per-stream nextn.hnorm + nextn.eh_proj([enorm(e); hnorm(h[c])]) -> d_R_[c]
+    // 2. nextn.hnorm, then nextn.eh_proj([enorm(e); h_norm[c]]) -> d_R_[c]. llama.cpp takes one RMS over all 4 streams here, but one
+    // per stream measured better: 2.28 against 2.20 tokens per step. It affects only the drafts, never the output.
+    cuda_rms_norm_batched(d_h_in, static_cast<const float*>(d_mtp_hnorm_.ptr), d_xn_, kHc, kEmbd, kRmsEps, stream_);
     for (int c = 0; c < kHc; ++c) {
-        cuda_rms_norm_batched(
-            d_h_in + static_cast<size_t>(c) * kEmbd,
-            static_cast<const float*>(d_mtp_hnorm_.ptr) + static_cast<size_t>(c) * kEmbd,
-            d_mtp_concat_ + kEmbd, 1, kEmbd, kRmsEps, stream_);
+        cudaMemcpyAsync(d_mtp_concat_ + kEmbd, d_xn_ + static_cast<size_t>(c) * kEmbd, kEmbd * sizeof(float), cudaMemcpyDeviceToDevice, st);
         cuda_gemv_any(d_mtp_eh_proj_.type, d_mtp_eh_proj_.ptr, 0, kEmbd, 2 * kEmbd,
                       d_mtp_concat_, d_R_ + static_cast<size_t>(c) * kEmbd, stream_);
     }
@@ -1209,11 +1218,7 @@ void Qwen4HybridEngine::verify_tokens_batch(
             uint32_t pt1 = prev_tok1_, pt2 = prev_tok2_;
             for (int t = 0; t < T; ++t) {
                 uint32_t tid_t = toks[static_cast<size_t>(t)];
-                const uint64_t h2 = (static_cast<uint64_t>(tid_t) * kPleMultH[0]) ^ (static_cast<uint64_t>(pt1) * kPleMultH[1]);
-                const uint64_t h3 = h2 ^ (static_cast<uint64_t>(pt2) * kPleMultH[2]);
-                for (int h = 0; h < 16; ++h) {
-                    all_rids[static_cast<size_t>(t) * 16 + h] = static_cast<uint32_t>(kPleOffH[h] + (((h < 8) ? h2 : h3) % kPleVocH[h]));
-                }
+                ple_row_ids(tid_t, pt1, pt2, all_rids.data() + static_cast<size_t>(t) * 16);
                 pt2 = pt1; pt1 = tid_t;
             }
             std::vector<uint32_t> uniq_ids = all_rids;
@@ -1252,7 +1257,7 @@ void Qwen4HybridEngine::verify_tokens_batch(
                     d_pf_gate_hc_ + static_cast<size_t>(t) * kHcDim,
                     d_pf_qkvz_    + static_cast<size_t>(t) * kHcDim,
                     static_cast<const uint16_t*>(d_ple_conv_.ptr),
-                    d_ple_hist_, 1, kHcDim, kSsmConvK, stream_);
+                    d_ple_hist_, 1, kHcDim, kPleDil, stream_);
                 cudaMemcpyAsync(h_snaps + static_cast<size_t>(t) * hist_n, d_ple_hist_, hist_n * sizeof(float), cudaMemcpyDeviceToHost, st);
             }
             ple_snapped = true;
@@ -1722,11 +1727,7 @@ uint32_t Qwen4HybridEngine::prefill_tokens_batched(
                         std::vector<uint32_t> all_row_ids(N * 16);
                         for (size_t t = 0; t < N; ++t) {
                             uint32_t tid_t = tokens[t];
-                            const uint64_t h2 = (static_cast<uint64_t>(tid_t) * kPleMultH[0]) ^ (static_cast<uint64_t>(pt1) * kPleMultH[1]);
-                            const uint64_t h3 = h2 ^ (static_cast<uint64_t>(pt2) * kPleMultH[2]);
-                            for (int h = 0; h < 16; ++h) {
-                                all_row_ids[t * 16 + h] = static_cast<uint32_t>(kPleOffH[h] + (((h < 8) ? h2 : h3) % kPleVocH[h]));
-                            }
+                            ple_row_ids(tid_t, pt1, pt2, all_row_ids.data() + t * 16);
                             pt2 = pt1; pt1 = tid_t;
                         }
 
@@ -1781,7 +1782,7 @@ uint32_t Qwen4HybridEngine::prefill_tokens_batched(
                             cuda_ple_conv1d_add_prefill(
                                 d_pf_R_, d_pf_gate_hc_, d_pf_qkvz_,
                                 static_cast<const uint16_t*>(d_ple_conv_.ptr),
-                                d_ple_hist_, B, kHcDim, kSsmConvK, stream_);
+                                d_ple_hist_, B, kHcDim, kPleDil, stream_);
                             cuda_f32_to_bf16(d_pf_R_, d_R_full + off * kHcDim, static_cast<size_t>(B) * kHcDim, stream_);
                         }
                         cudaMemcpyAsync(ple_conv_hist_.data(), d_ple_hist_, ple_conv_hist_.size() * sizeof(float), cudaMemcpyDeviceToHost, st);
@@ -2221,11 +2222,7 @@ uint32_t Qwen4HybridEngine::prefill_tokens_batched(
                 uint32_t pt1 = prev_tok1_, pt2 = prev_tok2_;
                 for (int t = 0; t < B; ++t) {
                     const uint32_t tid_t = tokens[off + t];
-                    const uint64_t h2 = (static_cast<uint64_t>(tid_t) * kPleMultH[0]) ^ (static_cast<uint64_t>(pt1) * kPleMultH[1]);
-                    const uint64_t h3 = h2 ^ (static_cast<uint64_t>(pt2) * kPleMultH[2]);
-                    for (int h = 0; h < 16; ++h) {
-                        row_ids[static_cast<size_t>(t) * 16 + h] = static_cast<uint32_t>(kPleOffH[h] + (((h < 8) ? h2 : h3) % kPleVocH[h]));
-                    }
+                    ple_row_ids(tid_t, pt1, pt2, row_ids.data() + static_cast<size_t>(t) * 16);
                     pt2 = pt1; pt1 = tid_t;
                 }
                 // One batched, overlapped read of the distinct rows
@@ -2283,10 +2280,10 @@ uint32_t Qwen4HybridEngine::prefill_tokens_batched(
                         }
                     }
                 });
-                // 4-tap depthwise conv1d over [history, normed[0..B-1]], split by channel
-                constexpr int kTaps = kSsmConvK;
+                // Dilated 4-tap depthwise conv1d over [history, normed[0..B-1]], split by channel
+                constexpr int kTaps = kPleConvK;
                 const auto normed_at = [&](int t) { // t < 0 reads the carried history
-                    return t >= 0 ? h_ple_normed.data() + static_cast<size_t>(t) * kHcDim : ple_conv_hist_.data() + static_cast<size_t>(t + kTaps - 1) * kHcDim;
+                    return t >= 0 ? h_ple_normed.data() + static_cast<size_t>(t) * kHcDim : ple_conv_hist_.data() + static_cast<size_t>(t + kPleHist) * kHcDim;
                 };
                 cpu_parallel_items(8, [&](int tid, int) {
                     const int i0 = kHcDim / 8 * tid, i1 = i0 + kHcDim / 8;
@@ -2295,7 +2292,7 @@ uint32_t Qwen4HybridEngine::prefill_tokens_batched(
                     for (int t = 0; t < B; ++t) {
                         float* Rt = h_ple_R.data() + static_cast<size_t>(t) * kHcDim;
                         const float* Gt = h_ple_gated.data() + static_cast<size_t>(t) * kHcDim;
-                        const float *x0 = normed_at(t - 3), *x1 = normed_at(t - 2), *x2 = normed_at(t - 1), *x3 = normed_at(t);
+                        const float *x0 = normed_at(t - 3 * kPleDil), *x1 = normed_at(t - 2 * kPleDil), *x2 = normed_at(t - kPleDil), *x3 = normed_at(t);
                         for (int i = i0; i < i1; ++i) {
                             float acc = 0.0f;
                             acc += w[0][i - i0] * x0[i];
@@ -2307,7 +2304,7 @@ uint32_t Qwen4HybridEngine::prefill_tokens_batched(
                     }
                 });
                 std::vector<float> new_hist(ple_conv_hist_.size());
-                for (int k = 0; k < kTaps - 1; ++k) std::memcpy(new_hist.data() + static_cast<size_t>(k) * kHcDim, normed_at(B - kTaps + 1 + k), kHcDim * sizeof(float));
+                for (int k = 0; k < kPleHist; ++k) std::memcpy(new_hist.data() + static_cast<size_t>(k) * kHcDim, normed_at(B - kPleHist + k), kHcDim * sizeof(float));
                 ple_conv_hist_ = std::move(new_hist);
                 cudaMemcpyAsync(d_pf_R_, h_ple_R.data(), h_ple_R.size() * sizeof(float), cudaMemcpyHostToDevice, st);
                 ms_pf_ple += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();

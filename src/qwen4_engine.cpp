@@ -171,7 +171,7 @@ bool Qwen4Engine::init(const std::string& shard1_path, const std::string& shard2
     }
 
     R_.resize(kHcDim, 0.0f);
-    ple_conv_hist_.resize((kSsmConvK - 1) * kHcDim, 0.0f);
+    ple_conv_hist_.resize(kPleHist * kHcDim, 0.0f);
     gdn_conv_state_.resize(static_cast<size_t>(gdn_cnt));
     gdn_ssm_state_.resize(static_cast<size_t>(gdn_cnt));
     for (int i = 0; i < gdn_cnt; ++i) {
@@ -267,7 +267,7 @@ void Qwen4Engine::run_ple_layer1(uint32_t token_id, int n_threads) {
     std::vector<uint8_t> raw_row;
     const uint64_t t0 = token_id;
     const uint64_t t1 = prev_tok1_;
-    const uint64_t t2 = prev_tok2_;
+    const uint64_t t2 = prev_tok1_ == 248044 ? 248044 : prev_tok2_; // end-of-text hides what is before it
     const uint64_t h2 = (t0 * kPleMult[0]) ^ (t1 * kPleMult[1]);
     const uint64_t h3 = h2 ^ (t2 * kPleMult[2]);
 
@@ -307,15 +307,15 @@ void Qwen4Engine::run_ple_layer1(uint32_t token_id, int n_threads) {
     const uint16_t* kw = reinterpret_cast<const uint16_t*>(s1.tensor_data(*fl.ple_conv1d));
     for (int i = 0; i < kHcDim; ++i) {
         float acc = 0.0f;
-        for (int k = 0; k < kSsmConvK - 1; ++k) {
-            acc += f16_u16_to_f32(kw[i * kSsmConvK + k]) * ple_conv_hist_[static_cast<size_t>(k * kHcDim + i)];
+        for (int k = 0; k < kPleConvK - 1; ++k) {
+            acc += f16_u16_to_f32(kw[i * kPleConvK + k]) * ple_conv_hist_[static_cast<size_t>(k * kPleDil * kHcDim + i)];
         }
-        acc += f16_u16_to_f32(kw[i * kSsmConvK + (kSsmConvK - 1)]) * normed[static_cast<size_t>(i)];
+        acc += f16_u16_to_f32(kw[i * kPleConvK + (kPleConvK - 1)]) * normed[static_cast<size_t>(i)];
         conv_out[static_cast<size_t>(i)] = acc;
     }
     // Shift history
-    std::memmove(ple_conv_hist_.data(), ple_conv_hist_.data() + kHcDim, static_cast<size_t>((kSsmConvK - 2) * kHcDim) * sizeof(float));
-    std::memcpy(ple_conv_hist_.data() + (kSsmConvK - 2) * kHcDim, normed.data(), kHcDim * sizeof(float));
+    std::memmove(ple_conv_hist_.data(), ple_conv_hist_.data() + kHcDim, static_cast<size_t>((kPleHist - 1) * kHcDim) * sizeof(float));
+    std::memcpy(ple_conv_hist_.data() + (kPleHist - 1) * kHcDim, normed.data(), kHcDim * sizeof(float));
 
     for (int i = 0; i < kHcDim; ++i) {
         R_[static_cast<size_t>(i)] += gated[static_cast<size_t>(i)] + silu_f(conv_out[static_cast<size_t>(i)]);

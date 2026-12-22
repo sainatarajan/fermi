@@ -122,6 +122,6 @@ void cuda_ple_gate_norm_prefill(
 void cuda_ple_conv1d_add_prefill(
     float* d_R, const float* d_G, const float* d_N,
     const uint16_t* d_kw_f16, float* d_hist,
-    int B, int hc_dim, int conv_k, void* stream);
+    int B, int hc_dim, int dil, void* stream);
 
 } // namespace fermi
