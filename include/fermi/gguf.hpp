@@ -41,6 +41,7 @@ enum class GgmlType : uint32_t {
     F64     = 28,
     IQ1_M   = 29,
     BF16    = 30,
+    NVFP4   = 40,
 };
 
 const char* ggml_type_name(GgmlType t) noexcept;
@@ -72,6 +73,7 @@ struct GgufSummary {
     uint64_t expert_used_count = 0;
     uint64_t expert_ffn_length = 0;
     uint64_t nextn_predict_layers = 0;
+    std::unordered_map<std::string, double> numbers; // every other scalar number or bool, by full key
 };
 
 class GgufMappedFile {

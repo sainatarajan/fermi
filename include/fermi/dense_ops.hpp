@@ -3,6 +3,7 @@
 #include "fermi/cpu_quant_vnni.hpp"
 #include "fermi/gguf.hpp"
 
+#include <cmath>
 #include <cstdint>
 
 namespace fermi {
@@ -19,10 +20,31 @@ struct BlockIq4Nl {
     uint16_t d;       // fp16 scale
     uint8_t  qs[16];  // 32 4-bit indices into kIq4NlLut
 };
+
+struct BlockQ5_0 {
+    uint16_t d;       // fp16 scale
+    uint8_t  qh[4];   // 5th bit of each weight
+    uint8_t  qs[16];  // low 4 bits
+};
+
+struct BlockNvfp4 {
+    uint8_t d[4];     // unsigned E4M3 scale per 16 weights
+    uint8_t qs[32];   // E2M1 weights
+};
 #pragma pack(pop)
 
 static_assert(sizeof(BlockQ6K) == 210, "BlockQ6K must be 210 bytes");
 static_assert(sizeof(BlockIq4Nl) == 18, "BlockIq4Nl must be 18 bytes");
+
+static_assert(sizeof(BlockQ5_0) == 22, "BlockQ5_0 must be 22 bytes");
+static_assert(sizeof(BlockNvfp4) == 36, "BlockNvfp4 must be 36 bytes");
+
+// Decodes an NVFP4 group scale, halved because the weight table holds doubled values
+inline float nvfp4_scale(uint8_t x) noexcept {
+    if (x == 0 || x == 0x7F) return 0.0f;
+    const int e = (x >> 3) & 0x0F, m = x & 7;
+    return 0.5f * (e == 0 ? std::ldexp(static_cast<float>(m), -9) : std::ldexp(1.0f + static_cast<float>(m) / 8.0f, e - 7));
+}
 
 inline float fp16_bits_to_f32(uint16_t h) noexcept;
 inline float bf16_bits_to_f32(uint16_t b) noexcept {
