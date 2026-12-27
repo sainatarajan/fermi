@@ -50,6 +50,15 @@ CharClass classify(uint32_t cp) {
     return CharClass::Other;
 }
 
+// Letter case as the GPT-4o pattern sees it: uppercase and title case, lowercase, or neither (other letters and marks)
+enum class LetterCase : uint8_t { Upper, Lower, None };
+
+LetterCase letter_case(uint32_t cp) {
+    if (cp < 0x80) return cp >= 'a' ? LetterCase::Lower : LetterCase::Upper;
+    if (in_ranges(unicode::kUpper, cp)) return LetterCase::Upper;
+    return in_ranges(unicode::kLower, cp) ? LetterCase::Lower : LetterCase::None;
+}
+
 // Decodes one codepoint and returns its byte length. Malformed bytes yield U+FFFD with length 1.
 size_t decode_utf8(const std::string& s, size_t i, uint32_t& cp) {
     const auto b = [&](size_t k) { return static_cast<uint8_t>(s[i + k]); };
@@ -122,6 +131,7 @@ bool BpeTokenizer::load_from_gguf(const std::string& gguf_path) {
     token_to_id_.clear();
     merge_rank_.clear();
 
+    uint32_t first_control = 0;
     for (uint64_t i = 0; i < nkv; ++i) {
         std::string k = rstr();
         uint32_t vt = 0;
@@ -146,6 +156,16 @@ bool BpeTokenizer::load_from_gguf(const std::string& gguf_path) {
                 std::string rule = rstr();
                 merge_rank_[std::move(rule)] = static_cast<uint32_t>(m);
             }
+        } else if (k == "tokenizer.ggml.pre" && vt == 8) {
+            gpt4o_words_ = rstr() == "inkling2";
+        } else if (k == "tokenizer.ggml.token_type" && vt == 9) {
+            uint32_t et = 0; uint64_t cnt = 0;
+            f.read(reinterpret_cast<char*>(&et), 4);
+            f.read(reinterpret_cast<char*>(&cnt), 8);
+            std::vector<int32_t> types(static_cast<size_t>(cnt));
+            f.read(reinterpret_cast<char*>(types.data()), static_cast<std::streamsize>(cnt * 4));
+            constexpr int32_t kControl = 3;
+            first_control = static_cast<uint32_t>(std::find(types.begin(), types.end(), kControl) - types.begin());
         } else if (k == "tokenizer.ggml.eos_token_id" && vt == 4) {
             f.read(reinterpret_cast<char*>(&eos_id_), 4);
         } else {
@@ -155,6 +175,7 @@ bool BpeTokenizer::load_from_gguf(const std::string& gguf_path) {
 
     auto it_f = token_to_id_.find("<|endoftext|>");
     if (it_f != token_to_id_.end()) first_special_ = it_f->second;
+    if (gpt4o_words_) first_special_ = first_control;
     auto it_s = token_to_id_.find("<|im_start|>");
     if (it_s != token_to_id_.end()) im_start_id_ = it_s->second;
     auto it_e = token_to_id_.find("<|im_end|>");
@@ -232,8 +253,12 @@ void BpeTokenizer::encode_word(const std::string& word_bpe, std::vector<uint32_t
 // Hand-written equivalent of the Qwen pre-tokenizer regex (alternatives tried in order):
 //   (?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD]) | [^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+ | \p{N}
 //   | ?[^\s\p{L}\p{M}\p{N}]+[\r\n]* | \s*[\r\n]+ | \s+(?!\S) | \s+
+// and of the GPT-4o one, with U = [\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}] and L = [\p{Ll}\p{Lm}\p{Lo}\p{M}]:
+//   [^\r\n\p{L}\p{N}]?U*L+('s|'t|...)? | [^\r\n\p{L}\p{N}]?U+L*('s|'t|...)? | \p{N}{1,3}
+//   | ?[^\s\p{L}\p{N}]+[\r\n/]* | \s*[\r\n]+ | \s+(?!\S) | \s+
 std::vector<uint32_t> BpeTokenizer::encode(const std::string& text) const {
     std::vector<CharClass> cls;
+    std::vector<LetterCase> lcase; // GPT-4o only
     std::vector<size_t> pos; // byte offset of each codepoint, plus end sentinel
     cls.reserve(text.size());
     pos.reserve(text.size() + 1);
@@ -242,6 +267,7 @@ std::vector<uint32_t> BpeTokenizer::encode(const std::string& text) const {
         pos.push_back(b);
         b += decode_utf8(text, b, cp);
         cls.push_back(classify(cp));
+        if (gpt4o_words_) lcase.push_back(letter_case(cp));
     }
     const size_t n = cls.size();
     pos.push_back(text.size());
@@ -256,12 +282,63 @@ std::vector<uint32_t> BpeTokenizer::encode(const std::string& text) const {
         return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + 32) : c;
     };
 
-    const auto match_end = [&](size_t i) -> size_t {
-        if (text[pos[i]] == '\'') {
+    // End of a contraction such as 's at i, or i if there is none
+    const auto contraction = [&](size_t i) -> size_t {
+        if (i < n && text[pos[i]] == '\'') {
             const char a = lower(i + 1), b = lower(i + 2);
             if (a == 's' || a == 't' || a == 'm' || a == 'd') return i + 2;
             if ((a == 'r' && b == 'e') || (a == 'v' && b == 'e') || (a == 'l' && b == 'l')) return i + 3;
         }
+        return i;
+    };
+    const auto whitespace_end = [&](size_t i) -> size_t { // up to its last newline, else all but the final char if text follows
+        size_t e = i, after_nl = i;
+        while (is_space(e)) {
+            ++e;
+            if (is_nl(e - 1)) after_nl = e;
+        }
+        if (after_nl > i) return after_nl;
+        return (e < n && e - i > 1) ? e - 1 : e;
+    };
+
+    const auto match_end_gpt4o = [&](size_t i) -> size_t {
+        const auto up  = [&](size_t k) { return is_word(k) && lcase[k] != LetterCase::Lower; };
+        const auto low = [&](size_t k) { return is_word(k) && lcase[k] != LetterCase::Upper; };
+        // U*L+ from s, or s if it does not match
+        const auto lower_word = [&](size_t s) {
+            size_t e = s;
+            while (up(e)) ++e;
+            if (low(e)) { while (low(e)) ++e; return e; }
+            while (e > s && !low(e - 1)) --e; // give back uppercase until a caseless letter can stand for L+
+            return e;
+        };
+        const auto upper_word = [&](size_t s) { while (up(s)) ++s; return s; };
+        const bool can_prefix = cls[i] != CharClass::Newline && cls[i] != CharClass::Letter && cls[i] != CharClass::Number;
+        for (const bool want_lower : {true, false}) {
+            for (size_t s = i + (can_prefix ? 1 : 0);; --s) {
+                const size_t e = want_lower ? lower_word(s) : upper_word(s);
+                if (e > s) return contraction(e);
+                if (s == i) break;
+            }
+        }
+        if (cls[i] == CharClass::Number) {
+            size_t e = i + 1;
+            while (e < n && e < i + 3 && cls[e] == CharClass::Number) ++e;
+            return e;
+        }
+        const auto symbol = [&](size_t k) { return k < n && (cls[k] == CharClass::Other || cls[k] == CharClass::Mark); };
+        if (symbol(i) || (text[pos[i]] == ' ' && symbol(i + 1))) {
+            size_t e = i + 1;
+            while (symbol(e)) ++e;
+            while (is_nl(e) || (e < n && text[pos[e]] == '/')) ++e;
+            return e;
+        }
+        return whitespace_end(i);
+    };
+
+    const auto match_end = [&](size_t i) -> size_t {
+        if (gpt4o_words_) return match_end_gpt4o(i);
+        if (const size_t e = contraction(i); e > i) return e;
         const bool can_prefix = cls[i] != CharClass::Newline && cls[i] != CharClass::Letter && cls[i] != CharClass::Number;
         if (is_word(i) || (can_prefix && is_word(i + 1))) {
             size_t e = i + 1;
@@ -275,14 +352,7 @@ std::vector<uint32_t> BpeTokenizer::encode(const std::string& text) const {
             while (is_nl(e)) ++e;
             return e;
         }
-        // Whitespace run: up to its last newline, else all but the final char if text follows.
-        size_t e = i, after_nl = i;
-        while (is_space(e)) {
-            ++e;
-            if (is_nl(e - 1)) after_nl = e;
-        }
-        if (after_nl > i) return after_nl;
-        return (e < n && e - i > 1) ? e - 1 : e;
+        return whitespace_end(i);
     };
 
     std::vector<uint32_t> ids;

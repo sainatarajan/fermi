@@ -42,6 +42,7 @@ const char* ggml_type_name(GgmlType t) noexcept {
         case GgmlType::F64: return "F64";
         case GgmlType::IQ1_M: return "IQ1_M";
         case GgmlType::BF16: return "BF16";
+        case GgmlType::NVFP4: return "NVFP4";
         default: return "UNKNOWN";
     }
 }
@@ -65,6 +66,8 @@ uint64_t ggml_type_block_size(GgmlType t) noexcept {
         case GgmlType::Q8_1:
         case GgmlType::IQ4_NL:
             return 32;
+        case GgmlType::NVFP4:
+            return 64;
         case GgmlType::Q2_K:
         case GgmlType::Q3_K:
         case GgmlType::Q4_K:
@@ -116,6 +119,7 @@ uint64_t ggml_type_byte_size(GgmlType t) noexcept {
         case GgmlType::IQ2_S:   return 82;
         case GgmlType::IQ4_XS:  return 136;
         case GgmlType::IQ1_M:   return 56;
+        case GgmlType::NVFP4:   return 36;
         default:                return 0;
     }
 }
@@ -314,6 +318,18 @@ bool GgufMappedFile::parse_header(const uint8_t* base, size_t max_bytes) {
             if (!c.read_uint_scalar(vtype, summary_.expert_ffn_length)) return false;
         } else if (key.ends_with(".nextn_predict_layers")) {
             if (!c.read_uint_scalar(vtype, summary_.nextn_predict_layers)) return false;
+        } else if (vtype == 6) {
+            float v = 0.0f;
+            if (!c.read(v)) return false;
+            summary_.numbers[key] = v;
+        } else if (vtype == 7) {
+            uint8_t v = 0;
+            if (!c.read(v)) return false;
+            summary_.numbers[key] = v;
+        } else if (vtype == 0 || vtype == 2 || vtype == 4 || vtype == 5 || vtype == 10 || vtype == 11) {
+            uint64_t v = 0;
+            if (!c.read_uint_scalar(vtype, v)) return false;
+            summary_.numbers[key] = static_cast<double>(static_cast<int64_t>(v));
         } else {
             if (!c.skip_value(vtype)) return false;
         }

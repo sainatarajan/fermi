@@ -15,4 +15,5 @@ __pycache__/
 # Local benchmarks, logs, profile & setup script
 benchmarks/
 fermi_expert_profile.bin
+fermi_inkling2_profile.bin
 init_git_history.sh

@@ -46,5 +46,5 @@ Write-Host "[fermi] Configuring ($BuildType, SM 8.9 + Zen 4 AVX-512)..." -Foregr
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 Write-Host "[fermi] Building all Fermi targets (phase1..4 + fermi_server)..." -ForegroundColor Cyan
-& $cmakeBin --build $buildDir --target fermi_phase1 fermi_phase2 fermi_phase3 fermi_phase4 fermi_server -j 16
+& $cmakeBin --build $buildDir --target fermi_phase1 fermi_phase2 fermi_phase3 fermi_phase4 fermi_server fermi_inkling2_ref fermi_inkling2_kernels fermi_inkling2_run -j 16
 exit $LASTEXITCODE

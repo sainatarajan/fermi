@@ -174,6 +174,81 @@ bool dequantize_row(GgmlType type, const void* W, uint64_t row_idx, int n_cols, 
             }
             return true;
         }
+        case GgmlType::Q4_K: {
+            const auto* blks = reinterpret_cast<const BlockQ4K*>(ptr);
+            for (int b = 0; b < n_cols / 256; ++b) {
+                const float d = f16_to_f32(blks[b].d), dmin = f16_to_f32(blks[b].dmin);
+                for (int s = 0; s < 8; ++s) {
+                    uint8_t sc, m;
+                    get_scale_min_k4_local(s, blks[b].scales, sc, m);
+                    const uint8_t* q = blks[b].qs + (s / 2) * 32;
+                    for (int l = 0; l < 32; ++l) {
+                        const int v = (s & 1) ? (q[l] >> 4) : (q[l] & 0x0F);
+                        out[b * 256 + s * 32 + l] = d * sc * static_cast<float>(v) - dmin * m;
+                    }
+                }
+            }
+            return true;
+        }
+        case GgmlType::Q6_K: {
+            const auto* blks = reinterpret_cast<const BlockQ6K*>(ptr);
+            for (int b = 0; b < n_cols / 256; ++b) {
+                const float d = f16_to_f32(blks[b].d);
+                for (int i = 0; i < 256; ++i) {
+                    const int half = i / 128, part = (i % 128) / 32, l = i % 32;
+                    const uint8_t lo = blks[b].ql[half * 64 + (part & 1) * 32 + l];
+                    const int hi = (blks[b].qh[half * 32 + l] >> (2 * part)) & 3;
+                    const int q = (((part >= 2) ? (lo >> 4) : (lo & 0x0F)) | (hi << 4)) - 32;
+                    out[b * 256 + i] = d * static_cast<float>(blks[b].scales[i / 16]) * static_cast<float>(q);
+                }
+            }
+            return true;
+        }
+        case GgmlType::IQ4_XS: {
+            const auto* blks = reinterpret_cast<const BlockIq4Xs*>(ptr);
+            for (int b = 0; b < n_cols / 256; ++b) {
+                const float d = f16_to_f32(blks[b].d);
+                for (int s = 0; s < 8; ++s) {
+                    const int lo = (blks[b].scales_l[s / 2] >> (4 * (s & 1))) & 0x0F;
+                    const int hi = (blks[b].scales_h >> (2 * s)) & 3;
+                    const float ds = d * static_cast<float>((lo | (hi << 4)) - 32);
+                    for (int l = 0; l < 16; ++l) {
+                        const uint8_t q = blks[b].qs[s * 16 + l];
+                        out[b * 256 + s * 32 + l]      = ds * static_cast<float>(kIq4NlLut[q & 0x0F]);
+                        out[b * 256 + s * 32 + l + 16] = ds * static_cast<float>(kIq4NlLut[q >> 4]);
+                    }
+                }
+            }
+            return true;
+        }
+        case GgmlType::Q5_0: {
+            const auto* blks = reinterpret_cast<const BlockQ5_0*>(ptr);
+            for (int b = 0; b < n_cols / 32; ++b) {
+                const float d = f16_to_f32(blks[b].d);
+                uint32_t qh = 0;
+                std::memcpy(&qh, blks[b].qh, sizeof(qh));
+                for (int j = 0; j < 32; ++j) {
+                    const uint8_t q = blks[b].qs[j % 16];
+                    const int v = ((j < 16) ? (q & 0x0F) : (q >> 4)) | (((qh >> j) & 1) << 4);
+                    out[b * 32 + j] = d * static_cast<float>(v - 16);
+                }
+            }
+            return true;
+        }
+        case GgmlType::NVFP4: {
+            const auto* blks = reinterpret_cast<const BlockNvfp4*>(ptr);
+            const __m512 lut = _mm512_setr_ps(0, 1, 2, 3, 4, 6, 8, 12, -0.0f, -1, -2, -3, -4, -6, -8, -12);
+            for (int b = 0; b < n_cols / 64; ++b) {
+                for (int s = 0; s < 4; ++s) { // 8 bytes: low nibbles are weights 0-7, high nibbles 8-15
+                    const __m128i q  = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(blks[b].qs + s * 8));
+                    const __m128i lo = _mm_and_si128(q, _mm_set1_epi8(0x0F));
+                    const __m128i hi = _mm_and_si128(_mm_srli_epi16(q, 4), _mm_set1_epi8(0x0F));
+                    const __m512i idx = _mm512_cvtepu8_epi32(_mm_unpacklo_epi64(lo, hi));
+                    _mm512_storeu_ps(out + b * 64 + s * 16, _mm512_mul_ps(_mm512_permutexvar_ps(idx, lut), _mm512_set1_ps(nvfp4_scale(blks[b].d[s]))));
+                }
+            }
+            return true;
+        }
         default:
             return false;
     }

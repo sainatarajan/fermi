@@ -8,7 +8,7 @@
 
 namespace fermi {
 
-// Full GPT-2 / Qwen4 Byte-Level BPE Tokenizer loaded directly from Shard 1 GGUF metadata.
+// GPT-2 byte-level BPE tokenizer loaded from GGUF metadata, with the word splitting of Qwen4 or GPT-4o (Inkling 2).
 class BpeTokenizer {
 public:
     bool load_from_gguf(const std::string& gguf_path);
@@ -23,6 +23,7 @@ public:
     uint32_t eos_id() const noexcept { return eos_id_; }
     uint32_t im_start_id() const noexcept { return im_start_id_; }
     uint32_t im_end_id() const noexcept { return im_end_id_; }
+    bool is_inkling2() const noexcept { return gpt4o_words_; }
     size_t vocab_size() const noexcept { return id_to_token_.size(); }
 
 private:
@@ -37,6 +38,7 @@ private:
     std::string byte_to_utf8_[256];
     std::unordered_map<std::string, uint8_t> utf8_to_byte_;
 
+    bool gpt4o_words_ = false;
     uint32_t first_special_ = 248044; // control tokens follow the ordinary vocabulary
     uint32_t eos_id_ = 248046;
     uint32_t im_start_id_ = 248045;

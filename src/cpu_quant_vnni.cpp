@@ -97,7 +97,7 @@ public:
         const int chunk = (n_items + active - 1) / active;
         fn(0, std::min(n_items, chunk));
 
-        while (done_.load(std::memory_order_acquire) < (active - 1)) {
+        while (done_.load(std::memory_order_acquire) < (max_workers_ - 1)) {
             _mm_pause();
         }
     }
@@ -125,7 +125,7 @@ public:
         const int chunk = (n_rows + active - 1) / active;
         fn(0, std::min(n_rows, chunk));
 
-        while (done_.load(std::memory_order_acquire) < (active - 1)) {
+        while (done_.load(std::memory_order_acquire) < (max_workers_ - 1)) {
             _mm_pause();
         }
     }
@@ -162,8 +162,9 @@ private:
                 const int rb = wid * chunk;
                 const int re = std::min(total_rows_, rb + chunk);
                 if (rb < re) invoker_(current_fn_, rb, re);
-                done_.fetch_add(1, std::memory_order_release);
             }
+            // Idle workers report too. Otherwise one that wakes late could mistake the next job for this one and run it twice.
+            done_.fetch_add(1, std::memory_order_release);
         }
     }
 
