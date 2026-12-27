@@ -61,7 +61,7 @@ struct InkGpuBatch {
 // Device bytes of scratch needed by ink_gpu_experts
 size_t ink_gpu_scratch_bytes(const InkShape& s);
 
-// Adds the experts' weighted outputs for d_X[T, n_embd] to d_Y[T, n_embd]. Four launches, whatever the number of experts.
+// d_Y[T, n_embd] = weighted sum of the experts' outputs for d_X[T, n_embd]. Needs at least one expert. Four launches, whatever the number of experts.
 void ink_gpu_experts(const InkShape& s, const InkGpuBatch& b, const float* d_X, float* d_Y, void* d_scratch, void* cuda_stream);
 
 } // namespace fermi

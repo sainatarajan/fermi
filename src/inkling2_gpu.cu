@@ -110,7 +110,7 @@ __global__ void down_kernel(const InkGpuBatch b, const InkShape s, const ActBloc
     }
     for (int t = 0; t < b.T; ++t) {
         const float v = warp_sum(out[t]);
-        if (lane == 0) Y[static_cast<size_t>(t) * s.n_embd + r] += v;
+        if (lane == 0) Y[static_cast<size_t>(t) * s.n_embd + r] = v;
     }
 }
 

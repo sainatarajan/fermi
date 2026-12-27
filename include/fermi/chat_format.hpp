@@ -22,4 +22,11 @@ std::vector<uint32_t> render_chat(const BpeTokenizer& tok, const Json& messages,
 // Returns false if the text isn't a well-formed call.
 bool parse_tool_call(const std::string& text, const Json* tools, std::vector<ToolCall>& out);
 
+// The same for Inkling 2 Mini. `effort` is the number its template puts in the system message, "0" (no thinking) to "0.99".
+// Without thinking and tools the prompt ends inside the reply's text; otherwise the model picks the kind of section it writes.
+std::vector<uint32_t> render_chat_inkling2(const BpeTokenizer& tok, const Json& messages, const Json* tools, const std::string& effort);
+
+// Parses the {"name":...,"args":{...}} text of an Inkling 2 tool call.
+bool parse_tool_call_inkling2(const std::string& text, ToolCall& out);
+
 } // namespace fermi

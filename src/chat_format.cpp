@@ -148,6 +148,22 @@ std::string argument_json(const std::string& raw, const Json* schema) {
     return Json::quote(raw);
 }
 
+// Json::dump without spaces, optionally with sorted keys
+std::string compact(const Json& j, bool sorted) {
+    if (j.is_array()) {
+        std::string out = "[";
+        for (size_t i = 0; i < j.arr.size(); ++i) out += (i ? "," : "") + compact(j.arr[i], sorted);
+        return out + "]";
+    }
+    if (!j.is_object()) return j.dump();
+    std::vector<const std::pair<std::string, Json>*> items;
+    for (const auto& kv : j.obj) items.push_back(&kv);
+    if (sorted) std::stable_sort(items.begin(), items.end(), [](const auto* a, const auto* b) { return a->first < b->first; });
+    std::string out = "{";
+    for (size_t i = 0; i < items.size(); ++i) out += (i ? "," : "") + Json::quote(items[i]->first) + ":" + compact(items[i]->second, sorted);
+    return out + "}";
+}
+
 } // namespace
 
 std::vector<uint32_t> render_chat(const BpeTokenizer& tok, const Json& messages, const Json* tools, const std::string& effort) {
@@ -235,6 +251,104 @@ bool parse_tool_call(const std::string& text, const Json* tools, std::vector<Too
         i = text.find(kFn, i);
     }
     out.insert(out.end(), calls.begin(), calls.end());
+    return true;
+}
+
+std::vector<uint32_t> render_chat_inkling2(const BpeTokenizer& tok, const Json& messages, const Json* tools, const std::string& effort) {
+    if (!messages.is_array() || messages.arr.empty()) throw std::runtime_error("messages must be a non-empty array");
+    PromptBuilder p(tok);
+    const auto section = [&](const char* role, const std::string& name, const char* kind, const std::string& text) {
+        p.special(role);
+        p.text(name);
+        p.special(kind);
+        p.text(text);
+        p.special("<|end_message|>");
+    };
+    if (tools && !tools->arr.empty()) {
+        std::string specs;
+        for (const Json& t : tools->arr) {
+            if (!t.is_object()) throw std::runtime_error("each tool must be an object");
+            const Json* f = t.find("function");
+            const Json& fn = f ? *f : t;
+            const Json* params = fn.find("parameters");
+            specs += (specs.empty() ? "" : ",") + ("{\"description\":" + Json::quote(fn.str("description"))) + ",\"name\":" + Json::quote(fn.str("name")) +
+                     ",\"parameters\":" + (params && !params->is_null() ? compact(*params, true) : "{}") + ",\"type\":" + Json::quote(t.str("type", "function")) + "}";
+        }
+        section("<|message_system|>", "tool_declare", "<|content_xml|>", "[" + specs + "]");
+    }
+    bool effort_done = false;
+    const auto put_effort = [&] {
+        if (!effort_done) section("<|message_system|>", "", "<|content_text|>", "Thinking effort level: " + effort);
+        effort_done = true;
+    };
+    for (const Json* m : order_messages(messages)) {
+        std::string role = m->str("role");
+        if (role == "developer") role = "system";
+        const bool assistant = role == "assistant";
+        const char* mark = assistant ? "<|message_model|>" : role == "user" ? "<|message_user|>" : role == "tool" ? "<|message_tool|>" : "<|message_system|>";
+        if (!assistant && role != "user" && role != "tool" && role != "system") throw std::runtime_error("unexpected message role '" + role + "'");
+        if (role != "system") put_effort();
+
+        std::string name = (assistant || role == "tool") ? m->str("name") : "";
+        const Json* calls = m->find("tool_calls");
+        const bool has_calls = assistant && calls && calls->is_array() && !calls->arr.empty();
+        if (role == "tool" && name.empty()) { // the tool is named by the call it answers
+            const std::string id = m->str("tool_call_id");
+            for (const Json& prev : messages.arr) {
+                const Json* pc = prev.find("tool_calls");
+                if (id.empty() || !pc) continue;
+                for (const Json& c : pc->arr) if (const Json* fn = c.find("function"); fn && c.str("id") == id) name = fn->str("name");
+            }
+        }
+        std::string reasoning;
+        if (assistant) {
+            const Json* r = m->find("reasoning_content");
+            reasoning = content_text(r ? r : m->find("reasoning"));
+            if (!reasoning.empty()) section(mark, name, "<|content_thinking|>", reasoning);
+        }
+        const Json* c = m->find("content");
+        if (c && c->is_array()) {
+            for (const Json& part : c->arr) {
+                if (!part.is_string() && part.str("type", "text") != "text" && part.str("type") != "input_text") throw std::runtime_error("only text content parts are supported");
+                section(mark, name, "<|content_text|>", part.is_string() ? part.s : part.str("text"));
+            }
+        } else if (const std::string text = content_text(c); !text.empty() || !(has_calls || !reasoning.empty())) {
+            section(mark, name, "<|content_text|>", text);
+        }
+        if (has_calls) {
+            for (const Json& call : calls->arr) {
+                const Json* f = call.find("function");
+                const Json& fn = (f && f->is_object()) ? *f : call;
+                const Json* a = fn.find("arguments");
+                Json args;
+                args.type = Json::Type::Object;
+                if (a && a->is_string() && !trim(a->s).empty()) {
+                    try { args = Json::parse(a->s); }
+                    catch (const std::exception&) { throw std::runtime_error("tool call arguments are not valid JSON"); }
+                } else if (a && !a->is_string() && !a->is_null()) {
+                    args = *a;
+                }
+                if (!args.is_object()) throw std::runtime_error("tool call arguments must be a JSON object");
+                std::stable_sort(args.obj.begin(), args.obj.end(), [](const auto& x, const auto& y) { return x.first < y.first; }); // top level only
+                const std::string fname = fn.str("name");
+                section("<|message_model|>", fname, "<|content_invoke_tool_json|>", "{\"name\":" + Json::quote(fname) + ",\"args\":" + compact(args, false) + "}");
+            }
+        }
+        if (assistant) p.special("<|content_model_end_sampling|>");
+    }
+    put_effort();
+    p.special("<|message_model|>");
+    if (effort == "0" && !(tools && !tools->arr.empty())) p.special("<|content_text|>");
+    return p.finish();
+}
+
+bool parse_tool_call_inkling2(const std::string& text, ToolCall& out) {
+    Json j;
+    try { j = Json::parse(text); } catch (const std::exception&) { return false; }
+    const Json* args = j.find("args");
+    if (j.str("name").empty() || (args && !args->is_object())) return false;
+    out.name = j.str("name");
+    out.arguments = args ? args->dump() : "{}";
     return true;
 }
 

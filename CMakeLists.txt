@@ -33,6 +33,7 @@ add_library(fermi_core STATIC
     src/inkling2_engine.cpp
     src/inkling2_cpu.cpp
     src/inkling2_gpu.cu
+    src/inkling2_hybrid.cu
 )
 
 target_link_libraries(fermi_core PUBLIC CUDA::cublas)
@@ -122,4 +123,14 @@ target_link_libraries(fermi_inkling2_kernels PRIVATE fermi_core)
 
 if(MSVC)
     target_compile_options(fermi_inkling2_kernels PRIVATE /O2 /arch:AVX512 /W3 /permissive- /EHsc /DNOMINMAX /DWIN32_LEAN_AND_MEAN)
+endif()
+
+add_executable(fermi_inkling2_run
+    src/inkling2_run.cpp
+)
+
+target_link_libraries(fermi_inkling2_run PRIVATE fermi_core)
+
+if(MSVC)
+    target_compile_options(fermi_inkling2_run PRIVATE /O2 /arch:AVX512 /W3 /permissive- /EHsc /DNOMINMAX /DWIN32_LEAN_AND_MEAN)
 endif()

@@ -1,10 +1,10 @@
 #include "fermi/bpe_tokenizer.hpp"
-#include "fermi/chat_format.hpp"
 #include "fermi/json.hpp"
-#include "fermi/qwen4_hybrid.hpp"
 
 #include <winsock2.h>
 #include <ws2tcpip.h>
+
+#include "server_models.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -31,17 +31,8 @@ constexpr const char* kDefaultShard1 =
 constexpr const char* kDefaultShard2 =
     R"(C:\models\Qwen4-35B-A3B-UD-IQ4_XS\Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf)";
 
-struct ChatRequest {
-    std::vector<uint32_t> prompt_ids;
-    fermi::Json tools;
-    bool has_tools = false;
-    int max_tokens = -1; // -1: up to the end of the context
-    bool stream = false;
-    bool thinking = false;
-};
-
 // Throws std::runtime_error with a message for the client if the request is not usable.
-ChatRequest parse_chat_request(const std::string& body, const fermi::BpeTokenizer& tok) {
+ChatRequest parse_chat_request(const std::string& body, const Model& model) {
     const fermi::Json j = fermi::Json::parse(body);
     if (!j.is_object()) throw std::runtime_error("the request body must be a JSON object");
     ChatRequest req{};
@@ -56,12 +47,8 @@ ChatRequest parse_chat_request(const std::string& body, const fermi::BpeTokenize
         if (effort.empty()) effort = kw->str("reasoning_effort");
         if (!think) think = kw->find("enable_thinking");
     }
-    const bool think_set = think && think->type == fermi::Json::Type::Bool;
-    if (effort == "max") effort = "xhigh";
-    if (effort == "medium") effort = "high";
-    if (effort != "low" && effort != "high" && effort != "xhigh") effort = (think_set && think->b) ? "high" : "off";
-    if (think_set && !think->b) effort = "off";
-    req.thinking = effort != "off";
+    std::optional<bool> on;
+    if (think && think->type == fermi::Json::Type::Bool) on = think->b;
 
     const fermi::Json* tools = j.find("tools");
     if (tools && tools->is_array() && !tools->arr.empty() && j.str("tool_choice") != "none") {
@@ -70,180 +57,9 @@ ChatRequest parse_chat_request(const std::string& body, const fermi::BpeTokenize
     }
     const fermi::Json* messages = j.find("messages");
     if (!messages) throw std::runtime_error("messages is required");
-    req.prompt_ids = fermi::render_chat(tok, *messages, req.has_tools ? &req.tools : nullptr, effort);
+    model.render(req, *messages, effort, on);
     return req;
 }
-
-// Splits generated tokens into reasoning, content and tool calls, and never emits a partial UTF-8 character.
-class OutputParser {
-public:
-    struct Event { enum Kind { Reasoning, Content, Tool } kind; std::string text; fermi::ToolCall call; };
-
-    OutputParser(const fermi::BpeTokenizer& tok, const fermi::Json* tools, bool thinking)
-        : tok_(tok), tools_(tools), think_end_(tok.special_id("</think>")),
-          call_begin_(tok.special_id("<tool_call>")), call_end_(tok.special_id("</tool_call>")), reasoning_(thinking) {}
-
-    std::vector<Event> push(uint32_t id) {
-        std::vector<Event> ev;
-        if (id == think_end_ && reasoning_) { flush_text(ev, true); reasoning_ = false; return ev; }
-        if (id == call_begin_ && !reasoning_ && !in_call_) {
-            flush_text(ev, true);
-            in_call_ = true;
-            return ev;
-        }
-        if (id == call_end_ && in_call_) { end_call(ev, true); return ev; }
-        buf_ += tok_.decode(id);
-        if (!in_call_) flush_text(ev, false);
-        return ev;
-    }
-    std::vector<Event> finish() {
-        std::vector<Event> ev;
-        if (in_call_) end_call(ev, false);
-        else flush_text(ev, true);
-        return ev;
-    }
-    int calls() const noexcept { return calls_; }
-
-private:
-    void end_call(std::vector<Event>& ev, bool closed) {
-        std::vector<fermi::ToolCall> parsed;
-        if (tools_ && fermi::parse_tool_call(buf_, tools_, parsed)) {
-            for (auto& c : parsed) { ev.push_back({Event::Tool, {}, std::move(c)}); ++calls_; }
-        } else { // show a malformed call to the client instead of hiding it
-            ev.push_back({Event::Content, "<tool_call>" + buf_ + (closed ? "</tool_call>" : ""), {}});
-        }
-        buf_.clear();
-        in_call_ = false;
-    }
-    void flush_text(std::vector<Event>& ev, bool all) {
-        size_t n = buf_.size();
-        if (!all) {
-            for (size_t back = 1; back <= 3 && back <= buf_.size(); ++back) {
-                const unsigned char c = static_cast<unsigned char>(buf_[buf_.size() - back]);
-                if ((c & 0xC0) == 0x80) continue;
-                const size_t need = c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : c >= 0xC0 ? 2 : 1;
-                if (need > back) n = buf_.size() - back;
-                break;
-            }
-        }
-        if (n == 0) return;
-        ev.push_back({reasoning_ ? Event::Reasoning : Event::Content, buf_.substr(0, n), {}});
-        buf_.erase(0, n);
-    }
-    const fermi::BpeTokenizer& tok_;
-    const fermi::Json* tools_;
-    uint32_t think_end_, call_begin_, call_end_;
-    bool reasoning_, in_call_ = false;
-    int calls_ = 0;
-    std::string buf_;
-};
-
-// Keeps the state of several conversations. The live one is in VRAM; others are parked in RAM (KV + GDN state).
-class ConversationCache {
-public:
-    ConversationCache(fermi::Qwen4HybridEngine& engine, size_t budget_bytes) : engine_(engine), budget_(budget_bytes) {}
-
-    // Puts the engine in the longest cached state that is a prefix of `prompt`; returns how many tokens it covers.
-    size_t resume(const std::vector<uint32_t>& prompt) {
-        Hit best = find(live_, prompt);
-        auto best_it = parked_.end();
-        for (auto it = parked_.begin(); it != parked_.end(); ++it) {
-            const Hit h = find(it->ckpts, prompt);
-            if (h.tokens > best.tokens) { best = h; best_it = it; }
-        }
-        if (best_it == parked_.end() && best.tokens > 0) {
-            engine_.restore_checkpoint(live_[best.index]);
-            live_.resize(best.index + 1); // later positions are about to be overwritten
-            return best.tokens;
-        }
-        std::optional<Parked> hit;
-        if (best_it != parked_.end()) { hit = std::move(*best_it); parked_.erase(best_it); }
-        park_live();
-        if (!hit) {
-            engine_.reset_state();
-            return 0;
-        }
-        const auto t0 = std::chrono::steady_clock::now();
-        live_ = std::move(hit->ckpts);
-        const int saved_pos = live_.back().pos; // the KV was saved up to the newest checkpoint
-        live_.resize(best.index + 1);
-        engine_.restore_kv(live_.back().pos, hit->kv.get(), saved_pos);
-        engine_.restore_checkpoint(live_.back());
-        std::printf("  [cache] restored a %zu-token conversation in %.0f ms\n", best.tokens, ms_since(t0));
-        return best.tokens;
-    }
-    // Adds a checkpoint of the live conversation. The newest three are kept.
-    void add_live(fermi::StateCheckpoint ckpt) {
-        live_.push_back(std::move(ckpt));
-        if (live_.size() > 3) live_.erase(live_.begin());
-    }
-    void park_live() {
-        if (!live_.empty() && live_.back().pos >= kMinTokens) park(std::move(live_));
-        live_.clear();
-    }
-
-private:
-    static constexpr int kMinTokens = 1024;                 // shorter prompts are quick to read again
-    static constexpr uint64_t kMinFreeRam = 2ULL << 30;    // left for other programs
-    using Checkpoints = std::vector<fermi::StateCheckpoint>; // of one conversation, oldest first
-    struct Parked { Checkpoints ckpts; std::unique_ptr<uint8_t[]> kv; size_t bytes = 0; };
-    struct Hit { size_t tokens = 0, index = 0; };
-
-    static double ms_since(std::chrono::steady_clock::time_point t) {
-        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
-    }
-    static size_t match(const std::vector<uint32_t>& have, const std::vector<uint32_t>& prompt) {
-        // One token must be left to evaluate, because the logits are not cached.
-        return have.size() < prompt.size() && std::equal(have.begin(), have.end(), prompt.begin()) ? have.size() : 0;
-    }
-    static Hit find(const Checkpoints& ckpts, const std::vector<uint32_t>& prompt) {
-        Hit h;
-        for (size_t i = 0; i < ckpts.size(); ++i) {
-            const size_t n = match(ckpts[i].token_history, prompt);
-            if (n > h.tokens) h = {n, i};
-        }
-        return h;
-    }
-    static uint64_t free_ram() {
-        MEMORYSTATUSEX ms{};
-        ms.dwLength = sizeof(ms);
-        return GlobalMemoryStatusEx(&ms) ? ms.ullAvailPhys : 0;
-    }
-    void park(Checkpoints&& c) {
-        const auto t0 = std::chrono::steady_clock::now();
-        const auto& hist = c.back().token_history;
-        const size_t n = hist.size();
-        const int pos = c.back().pos;
-        // An older copy of the same conversation is of no more use.
-        std::erase_if(parked_, [&](const Parked& p) {
-            const auto& h = p.ckpts.back().token_history;
-            return h.size() <= n && std::equal(h.begin(), h.end(), hist.begin());
-        });
-        const size_t kv = engine_.kv_bytes(pos);
-        size_t bytes = kv;
-        for (const auto& k : c) bytes += k.bytes();
-        size_t used = 0;
-        for (const Parked& p : parked_) used += p.bytes;
-        while (!parked_.empty() && (used + bytes > budget_ || free_ram() < kMinFreeRam + kv)) {
-            used -= parked_.front().bytes; // oldest first
-            parked_.erase(parked_.begin());
-        }
-        if (bytes > budget_ || free_ram() < kMinFreeRam + kv) {
-            std::printf("  [cache] no room to park a %zu-token conversation (%.0f MiB)\n", n, bytes / 1048576.0);
-            return;
-        }
-        Parked p{std::move(c), std::make_unique_for_overwrite<uint8_t[]>(kv), bytes};
-        engine_.save_kv(pos, p.kv.get());
-        parked_.push_back(std::move(p));
-        std::printf("  [cache] parked a %zu-token conversation (%.0f MiB) in %.0f ms; %zu parked\n",
-                    n, bytes / 1048576.0, ms_since(t0), parked_.size());
-    }
-
-    fermi::Qwen4HybridEngine& engine_;
-    size_t budget_;
-    Checkpoints live_;
-    std::vector<Parked> parked_; // oldest first
-};
 
 bool send_all(SOCKET sock, const std::string& data) {
     size_t sent = 0;
@@ -312,6 +128,7 @@ int main(int argc, char** argv) {
     int cache_mib = 1024; // RAM for parked conversations
     std::string shard1 = kDefaultShard1;
     std::string shard2 = kDefaultShard2;
+    int vram_mib = 7100;  // Inkling 2 only: most graphics memory in use on the card, other programs included
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -321,6 +138,8 @@ int main(int argc, char** argv) {
         else if (a == "--cache-mib" && i + 1 < argc) cache_mib = std::stoi(argv[++i]);
         else if (a == "--shard1" && i + 1 < argc) shard1 = argv[++i];
         else if (a == "--shard2" && i + 1 < argc) shard2 = argv[++i];
+        else if (a == "--model" && i + 1 < argc) shard1 = argv[++i]; // a single-file model, which is Inkling 2 Mini
+        else if (a == "--vram" && i + 1 < argc) vram_mib = std::stoi(argv[++i]);
     }
 
     std::cout << "[fermi-server] Loading tokenizer & model (ctx=" << max_ctx << ")...\n";
@@ -330,14 +149,19 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    fermi::Qwen4HybridEngine engine;
-    if (!engine.init(shard1, shard2, max_ctx, /*vram_expert_mib=*/4400)) {
-        std::cerr << "[ERROR] Failed to initialize Qwen4HybridEngine.\n";
+    const size_t cache_bytes = static_cast<size_t>(std::max(cache_mib, 0)) << 20;
+    std::unique_ptr<Model> model;
+    if (tok.is_inkling2()) {
+        auto m = std::make_unique<Inkling2Model>(tok, cache_bytes);
+        if (m->init(shard1, max_ctx, vram_mib)) model = std::move(m);
+    } else {
+        auto m = std::make_unique<Qwen4Model>(tok, cpu_threads, cache_bytes);
+        if (m->init(shard1, shard2, max_ctx)) model = std::move(m);
+    }
+    if (!model) {
+        std::cerr << "[ERROR] Failed to initialize the engine.\n";
         return 1;
     }
-    const auto& st = engine.stats();
-    std::printf("[fermi-server] Ready! vocab=%zu | VRAM: dense=%.1f MiB, hot_experts=%.1f MiB (%zu slabs), state=%.1f MiB\n",
-                tok.vocab_size(), st.vram_dense_mib, st.vram_experts_mib, st.hot_experts_resident, st.vram_state_mib);
 
     WSADATA wsa{};
     if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return 1;
@@ -360,10 +184,8 @@ int main(int argc, char** argv) {
 
     std::cout << "[fermi-server] Listening on http://127.0.0.1:" << port << " (OpenAI API)\n" << std::flush;
 
-    ConversationCache cache(engine, static_cast<size_t>(std::max(cache_mib, 0)) << 20);
-
     const auto handle_chat = [&](SOCKET client, const std::string& body) {
-        const ChatRequest req = parse_chat_request(body, tok);
+        const ChatRequest req = parse_chat_request(body, *model);
         const auto& prompt_ids = req.prompt_ids;
         const size_t limit = static_cast<size_t>(max_ctx - 4);
         if (prompt_ids.size() >= limit) {
@@ -373,34 +195,14 @@ int main(int argc, char** argv) {
         }
 
         const auto t_prefill0 = std::chrono::steady_clock::now();
-        const size_t start_idx = cache.resume(prompt_ids);
-
-        // The follow-up turn re-renders this prompt unchanged up to and including "<think></think>", so checkpoint
-        // everything but the last token. With thinking on, the reasoning comes next and clients may drop it from
-        // history, so stop before the assistant header instead.
-        size_t ckpt_pos = prompt_ids.size() - 1;
-        if (req.thinking) while (ckpt_pos > 0 && prompt_ids[ckpt_pos] != tok.im_start_id()) --ckpt_pos;
-        const auto at = [&](size_t i) { return prompt_ids.begin() + static_cast<std::ptrdiff_t>(i); };
-        size_t done = start_idx;
-        const auto read_to = [&](size_t end) {
-            if (end <= done) return;
-            engine.prefill_tokens_batched({at(done), at(end)}, /*compute_last_logits=*/false, /*chunk_size=*/1024, cpu_threads);
-            cache.add_live(engine.save_checkpoint({at(0), at(end)}));
-            done = end;
-        };
-        // If most of the new text comes before the last message, checkpoint there too: another question about the same
-        // material can then start from it.
-        size_t last_msg = prompt_ids.size() - 1;
-        for (int headers = 0; last_msg > 0; --last_msg) if (prompt_ids[last_msg] == tok.im_start_id() && ++headers == 2) break;
-        if (last_msg >= start_idx + 1024) read_to(last_msg);
-        read_to(ckpt_pos);
-        uint32_t next_tok = engine.prefill_tokens_batched({at(done), prompt_ids.end()}, /*compute_last_logits=*/true, /*chunk_size=*/1024, cpu_threads);
+        const size_t start_idx = model->resume(prompt_ids);
+        uint32_t next_tok = model->read_prompt(prompt_ids, start_idx, req.thinking);
         const double prefill_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_prefill0).count();
         const int eval_prompt_n = static_cast<int>(prompt_ids.size() - start_idx);
 
         static uint64_t n_requests = 0;
         const std::string id = "chatcmpl-fermi-" + std::to_string(std::time(nullptr)) + "-" + std::to_string(++n_requests);
-        const std::string head = "{\"id\":\"" + id + "\",\"created\":" + std::to_string(std::time(nullptr)) + ",\"model\":\"fermi-qwen4-35b-a3b-ud-iq4_xs\",";
+        const std::string head = "{\"id\":\"" + id + "\",\"created\":" + std::to_string(std::time(nullptr)) + ",\"model\":\"" + model->id() + "\",";
         bool connected = true;
         const auto send_chunk = [&](const std::string& delta) {
             connected = connected && send_all(client, "data: " + head + "\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":" +
@@ -411,7 +213,7 @@ int main(int argc, char** argv) {
             send_chunk("{\"role\":\"assistant\"}");
         }
 
-        OutputParser parser(tok, req.has_tools ? &req.tools : nullptr, req.thinking);
+        const auto parser = model->parser(req);
         std::string content, reasoning, calls_json;
         int n_calls = 0;
         const auto emit = [&](std::vector<OutputParser::Event> events) {
@@ -430,29 +232,27 @@ int main(int argc, char** argv) {
             }
         };
 
-        const fermi::HybridStats s0 = engine.stats();
         const auto t_dec0 = std::chrono::steady_clock::now();
-        const auto is_stop = [&](uint32_t t) { return t == tok.eos_id() || t == tok.im_end_id() || t == tok.special_id("<|endoftext|>"); };
         const int max_new = req.max_tokens < 0 ? max_ctx : req.max_tokens;
         int generated = 0;
-        bool stopped = is_stop(next_tok);
+        bool stopped = model->is_stop(next_tok);
         std::vector<uint32_t> seq = prompt_ids; // everything the engine has been given or has produced
         seq.push_back(next_tok);
-        if (!stopped && max_new > 0) { emit(parser.push(next_tok)); generated = 1; }
-        while (!stopped && connected && generated < max_new && engine.current_pos() < max_ctx - 4) {
-            const auto batch = engine.decode_step_speculative(next_tok, {}, /*n_draft_max=*/2, cpu_threads);
+        if (!stopped && max_new > 0) { emit(parser->push(next_tok)); generated = 1; }
+        while (!stopped && connected && generated < max_new && model->pos() < max_ctx - 4) {
+            const auto batch = model->next(seq);
             seq.insert(seq.end(), batch.begin(), batch.end());
             for (uint32_t t : batch) {
                 next_tok = t;
-                if (is_stop(t)) { stopped = true; break; }
-                emit(parser.push(t));
+                if (model->is_stop(t)) { stopped = true; break; }
+                emit(parser->push(t));
                 if (++generated >= max_new) break;
             }
         }
-        emit(parser.finish());
+        emit(parser->finish());
         const double dec_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_dec0).count();
 
-        const char* finish = !stopped ? "length" : parser.calls() ? "tool_calls" : "stop";
+        const char* finish = !stopped ? "length" : parser->calls() ? "tool_calls" : "stop";
         char tail[512];
         std::snprintf(tail, sizeof(tail),
             "\"usage\":{\"prompt_tokens\":%zu,\"completion_tokens\":%d,\"total_tokens\":%zu,\"cached_tokens\":%zu,\"prompt_tokens_details\":{\"cached_tokens\":%zu}},"
@@ -470,25 +270,10 @@ int main(int argc, char** argv) {
             send_json(client, 200, head + "\"object\":\"chat.completion\",\"choices\":[{\"index\":0,\"message\":" + msg + "},\"finish_reason\":\"" + finish + "\"}]," + tail);
         }
 
-        // The next turn usually repeats this reply, so it can resume from here instead of reading it again. The last token was
-        // produced but not processed.
-        seq.pop_back();
-        if (seq.size() > prompt_ids.size() && static_cast<int>(seq.size()) == engine.current_pos()) cache.add_live(engine.save_checkpoint(seq));
+        model->end_turn(seq, prompt_ids.size());
 
         std::printf("  [prompt] %zu tok (%zu cached) in %.0f ms\n", prompt_ids.size(), start_idx, prefill_ms);
-        const fermi::HybridStats& s1 = engine.stats();
-        const double steps = static_cast<double>(s1.mtp_verify_steps - s0.mtp_verify_steps);
-        if (steps < 1.0) return;
-        const double hits = static_cast<double>(s1.expert_gpu_hits - s0.expert_gpu_hits);
-        const double miss = static_cast<double>(s1.expert_cpu_misses - s0.expert_cpu_misses);
-        std::printf("  [decode] %d tok %.1f tok/s | %.2f tok/step accept=%.1f%% | expert hit=%.1f%% | ms/step: draft=%.1f verify=%.1f "
-                    "(gpu-wait=%.1f cpu-experts=%.1f) swap=%.1f | %.1f swaps/step\n",
-                    generated, generated * 1000.0 / dec_ms, generated / steps,
-                    100.0 * static_cast<double>(s1.mtp_accepted - s0.mtp_accepted) / std::max<double>(1.0, static_cast<double>(s1.mtp_drafted - s0.mtp_drafted)),
-                    100.0 * hits / std::max(1.0, hits + miss),
-                    (s1.ms_draft - s0.ms_draft) / steps, (s1.ms_verify - s0.ms_verify) / steps,
-                    (s1.ms_verify_wait - s0.ms_verify_wait) / steps, (s1.ms_verify_cold - s0.ms_verify_cold) / steps,
-                    (s1.ms_swap - s0.ms_swap) / steps, static_cast<double>(s1.expert_swaps - s0.expert_swaps) / steps);
+        model->print_stats(generated, dec_ms);
     };
 
     // Accuracy check: prefills tokens[0, start), then feeds the rest as given and reports how the model scored each one.
@@ -510,8 +295,6 @@ int main(int argc, char** argv) {
         const size_t start = static_cast<size_t>(start_ll);
         const bool verify = j.str("path") == "verify";
 
-        cache.park_live();
-        engine.reset_state();
         std::string out = "{\"positions\":[";
         std::vector<int> order;
         size_t pos = start;
@@ -530,21 +313,7 @@ int main(int argc, char** argv) {
             out += "]}";
             ++pos;
         };
-        std::vector<float> logits;
-        engine.prefill_tokens_batched({ids.begin(), ids.begin() + static_cast<std::ptrdiff_t>(start)}, true, 1024, cpu_threads);
-        engine.copy_last_logits(logits);
-        report(logits.data());
-        for (size_t fed = start; pos < ids.size(); ) {
-            if (verify && fed + 3 <= ids.size()) {
-                engine.score_tokens3({ids[fed], ids[fed + 1], ids[fed + 2]}, logits, cpu_threads);
-                fed += 3;
-                for (size_t t = 0; t < 3 && pos < ids.size(); ++t) report(logits.data() + t * 248320);
-            } else {
-                engine.forward_token(ids[fed++], true, cpu_threads);
-                engine.copy_last_logits(logits);
-                report(logits.data());
-            }
-        }
+        model->score(ids, start, verify, report);
         send_json(client, 200, out + "]}");
     };
 
@@ -557,7 +326,7 @@ int main(int argc, char** argv) {
             if (read_http_request(client, method, path, body)) {
                 if (method == "GET" && path == "/health") send_json(client, 200, "{\"status\":\"ok\"}");
                 else if (method == "GET" && path == "/v1/models")
-                    send_json(client, 200, "{\"object\":\"list\",\"data\":[{\"id\":\"fermi-qwen4-35b-a3b-ud-iq4_xs\",\"object\":\"model\",\"owned_by\":\"fermi\"}]}");
+                    send_json(client, 200, "{\"object\":\"list\",\"data\":[{\"id\":\"" + std::string(model->id()) + "\",\"object\":\"model\",\"owned_by\":\"fermi\"}]}");
                 else if (method == "POST" && path == "/v1/chat/completions") handle_chat(client, body);
                 else if (method == "POST" && path == "/fermi/score") handle_score(client, body);
                 else send_json(client, 404, error_json("no such endpoint", "not_found"));
